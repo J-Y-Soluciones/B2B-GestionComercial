@@ -41,10 +41,12 @@ export class SalesService {
     }
 
     let proformaCodeRef: string | null = null;
+    const proformaDetailPriceMap = new Map<string, number>();
 
     if (dto.proformaId) {
       const proforma = await this.prisma.proforma.findUnique({
         where: { id: dto.proformaId },
+        include: { details: true },
       });
 
       if (!proforma) {
@@ -82,13 +84,22 @@ export class SalesService {
       }
 
       proformaCodeRef = proforma.code;
+      for (const detail of proforma.details) {
+        proformaDetailPriceMap.set(detail.productId, Number(detail.unitPrice));
+      }
     }
 
-    // PROTECCIÓN H01 & H08: Obtener precios oficiales, estado activo y condición fiscal (isTaxable)
+    // PROTECCIÓN H01 & H08: Obtener precios oficiales, escalas por volumen y condición fiscal
     const productIds = dto.items.map((i) => i.productId);
     const productsInDb = await this.prisma.product.findMany({
       where: { id: { in: productIds } },
-      include: { priceTiers: true },
+      include: {
+        priceTiers: true,
+        quantityTiers: {
+          where: { isActive: true },
+          orderBy: { minQuantity: 'desc' },
+        },
+      },
     });
 
     const productMap = new Map(productsInDb.map((p) => [p.id, p]));
@@ -117,7 +128,27 @@ export class SalesService {
         );
       }
 
-      const officialUnitPrice = Number(tierConfig.price);
+      const baseTierPrice = Number(tierConfig.price);
+
+      // Si viene de una proforma, usar el precio oficial pactado en la proforma;
+      // si es venta directa, evaluar si aplica escala por volumen activa
+      let officialUnitPrice = baseTierPrice;
+      if (dto.proformaId && proformaDetailPriceMap.has(item.productId)) {
+        officialUnitPrice = proformaDetailPriceMap.get(item.productId)!;
+      } else {
+        const matchedVolumeTier = product.quantityTiers.find(
+          (qt) =>
+            item.quantity >= qt.minQuantity &&
+            (qt.maxQuantity === null || item.quantity <= qt.maxQuantity),
+        );
+        const volumePrice = matchedVolumeTier
+          ? Number(matchedVolumeTier.tierPrice)
+          : null;
+        if (volumePrice !== null && volumePrice < baseTierPrice) {
+          officialUnitPrice = volumePrice;
+        }
+      }
+
       const lineTotal = Number((officialUnitPrice * item.quantity).toFixed(2));
       grandTotal += lineTotal;
 
@@ -160,7 +191,6 @@ export class SalesService {
     const taxableItems = processedItems.filter((i) => i.isTaxable);
     const nonTaxableItems = processedItems.filter((i) => !i.isTaxable);
 
-    // Regla estricta del PM: Nunca facturar productos 🔴 Sin Factura
     if (wantsFiscal && taxableItems.length === 0) {
       throw new BadRequestException(
         'Ninguno de los repuestos en esta orden cuenta con sustento de factura (🔴 Sin Factura). Debe emitirla como Nota de Venta Interna.',
@@ -171,7 +201,6 @@ export class SalesService {
     const requiresSplit =
       wantsFiscal && taxableItems.length > 0 && nonTaxableItems.length > 0;
 
-    // Validar requisitos SUNAT sobre el monto que efectivamente irá a Boleta/Factura
     const fiscalTotal = Number(
       taxableItems.reduce((acc, i) => acc + i.subtotal, 0).toFixed(2),
     );
@@ -192,7 +221,6 @@ export class SalesService {
       }
     }
 
-    // CASO A: Venta Simple (100% Nota de Venta, o 100% Facturable)
     if (!requiresSplit) {
       return this.processSingleSale({
         items: processedItems,
@@ -205,7 +233,6 @@ export class SalesService {
       });
     }
 
-    // CASO B: Venta Mixta (División automática en 2 comprobantes: Fiscal + Nota de Venta Interna)
     const internalTotal = Number((grandTotal - fiscalTotal).toFixed(2));
     const { fiscalPayments, internalPayments } = this.splitPaymentsByAmount(
       dto.payments,
@@ -234,7 +261,7 @@ export class SalesService {
       invoiceType: 'NOTA_VENTA',
       customer,
       sellerId,
-      proformaId: null, // Evita colisión con @unique de Sale.proformaId
+      proformaId: null,
       notes: [
         dto.notes,
         `[DESGLOSE INTERNO 🔴] Repuestos sin factura vinculados a ${fiscalSale.code}${proformaCodeRef ? ` (Proforma ${proformaCodeRef})` : ''}`,
@@ -251,7 +278,17 @@ export class SalesService {
   }
 
   private async processSingleSale(params: {
-    items: any[];
+    items: {
+      productId: string;
+      supplierId: string;
+      quantity: number;
+      unitPrice: number;
+      priceTier: number;
+      costPrice: number;
+      subtotal: number;
+      internalCode: string;
+      productName: string;
+    }[];
     payments: CreateSaleDto['payments'];
     invoiceType: 'BOLETA' | 'FACTURA' | 'NOTA_VENTA';
     customer: {
@@ -292,7 +329,6 @@ export class SalesService {
     let cdrHash: string | null = null;
     let errorMessage: string | null = null;
 
-    // Transmitir a NubeFact si es Boleta o Factura electrónica
     if (isFiscal) {
       const nfResponse = await this.nubefactService.emitComprobante({
         invoiceType: params.invoiceType as 'BOLETA' | 'FACTURA',
@@ -390,7 +426,6 @@ export class SalesService {
       }
     }
 
-    // Asegurar que la suma interna cuadre exacto si hubo redondeo
     const sumInternal = internalPayments.reduce((acc, p) => acc + p.amount, 0);
     if (
       internalPayments.length > 0 &&

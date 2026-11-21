@@ -14,6 +14,7 @@ import { SuppliersModule } from './modules/suppliers/suppliers.module.js';
 import { UsersModule } from './modules/users/users.module.js';
 import { SalesModule } from './modules/sales/sales.module.js';
 import { DemoProtectionGuard } from './core/guards/demo-protection.guard.js';
+import { PromotionsModule } from './modules/promotions/promotions.module.js';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { DemoProtectionGuard } from './core/guards/demo-protection.guard.js';
     SuppliersModule,
     UsersModule,
     SalesModule,
+    PromotionsModule,
   ],
   providers: [
     {
