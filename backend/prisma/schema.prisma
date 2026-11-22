@@ -65,6 +65,7 @@ model User {
   proformas    Proforma[]           @relation("SellerProformas")
   statusLogs   ProformaStatusLog[]  @relation("UserStatusLogs")
   sales        Sale[]               @relation("SellerSales")
+  workshopProspects WorkshopProspect[]
   
   createdAt    DateTime             @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime             @updatedAt @db.Timestamptz(6)
@@ -359,5 +360,26 @@ model Invoice {
   sale         Sale          @relation(fields: [saleId], references: [id], onDelete: Cascade)
 
   @@index([fullCode])
-  @@index([status])
+  @@index([status]) 
+}
+
+ // 5. PROSPECTOS DE TALLERES (CLIENTES POTENCIALES EN CAMPO)
+model WorkshopProspect {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  firstName           String    @db.VarChar(100)
+  lastName            String    @db.VarChar(100)
+  phone               String    @db.VarChar(20)
+  workshopName        String?   @db.VarChar(180)
+  location            String    @db.Text
+  notes               String?   @db.Text
+  convertedCustomerId String?   @db.Uuid
+  convertedAt         DateTime? @db.Timestamptz(6)
+  createdById         String    @db.Uuid
+
+  createdBy           User      @relation(fields: [createdById], references: [id])
+  createdAt           DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime  @updatedAt @db.Timestamptz(6)
+
+  @@index([phone])
+  @@index([createdById])
 }
