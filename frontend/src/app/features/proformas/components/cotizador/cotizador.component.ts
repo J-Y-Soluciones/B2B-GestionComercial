@@ -9,7 +9,11 @@ import { ProformasApiService } from '../../../../core/api/proformas-api.service'
 import { ProformasService } from '../../../../core/services/proformas.service';
 import { ToastService } from '../../../../core/services/toast.service';
 import type { Customer } from '../../../../core/models/customer.model';
-import type { Product, SupplierStock } from '../../../../core/models/product.model';
+import type {
+  Product,
+  ProductQuantityTier,
+  SupplierStock,
+} from '../../../../core/models/product.model';
 import type { CreateProformaPayload } from '../../../../core/models/proforma.model';
 
 export interface CotizadorCartItem {
@@ -19,9 +23,15 @@ export interface CotizadorCartItem {
   unitPrice: number;
   subtotal: number;
   requiresApproval: boolean;
+  appliedVolumeLabel: string | null;
   selectedSupplierId?: string;
   selectedSupplierName?: string;
   supplierId?: string;
+}
+
+interface SupplierStockLegacyCompatible extends SupplierStock {
+  supplier?: { id?: string; name?: string };
+  quantity?: number;
 }
 
 @Component({
@@ -59,7 +69,7 @@ export class CotizadorComponent implements OnInit {
     'Transmisión 4x4',
   ];
 
-  // Selección interactiva de Proveedor por Producto: { [productId]: supplierStockId }
+  // Selección interactiva de Proveedor por Producto
   selectedSupplierByProduct = signal<Record<string, string>>({});
 
   // Carrito / Matriz Transaccional
@@ -98,7 +108,6 @@ export class CotizadorComponent implements OnInit {
     this.searchProducts();
   }
 
-  // Categorías con conteo dinámico reactivo
   categoryOptions = computed(() => {
     const results = this.productSearchResults();
     const base = [
@@ -128,7 +137,6 @@ export class CotizadorComponent implements OnInit {
     if (event.key === 'F2') {
       event.preventDefault();
       event.stopPropagation();
-      // Invoca el método que ya tienes para enviar/guardar la proforma
       this.submitProforma();
     }
   }
@@ -208,9 +216,8 @@ export class CotizadorComponent implements OnInit {
     if (!prod || !prod.stocks || prod.stocks.length === 0) return undefined;
     const selectedId = this.selectedSupplierByProduct()[prod.id];
     if (selectedId) {
-      const found = prod.stocks.find(
-        (s: any) =>
-          s.id === selectedId || s.supplierId === selectedId || s.supplier?.id === selectedId,
+      const found = (prod.stocks as SupplierStockLegacyCompatible[]).find(
+        (s) => s.id === selectedId || s.supplierId === selectedId || s.supplier?.id === selectedId,
       );
       if (found) return found;
     }
@@ -218,13 +225,12 @@ export class CotizadorComponent implements OnInit {
   }
 
   getItemStockLimit(item: CotizadorCartItem): number {
-    if (!item || !item.product || !item.product.stocks || item.product.stocks.length === 0) {
+    if (!item?.product?.stocks?.length) {
       return 0;
     }
 
-    const stocks = item.product.stocks as any[];
+    const stocks = item.product.stocks as SupplierStockLegacyCompatible[];
 
-    // 1. Coincidencia directa por IDs (stockId, supplierId, o supplier.id)
     if (item.selectedSupplierId) {
       const match = stocks.find(
         (s) =>
@@ -237,7 +243,6 @@ export class CotizadorComponent implements OnInit {
       }
     }
 
-    // 2. Coincidencia por nombre del proveedor
     if (item.selectedSupplierName) {
       const targetName = item.selectedSupplierName.trim().toLowerCase();
       const matchByName = stocks.find((s) => {
@@ -249,20 +254,68 @@ export class CotizadorComponent implements OnInit {
       }
     }
 
-    // 3. Fallback al primer stock numérico válido
     return Number(stocks[0]?.stock) || 0;
+  }
+
+  /**
+   * Obtiene la primera escala activa de volumen para mostrarla como referencia en el catálogo
+   */
+  getFirstActiveVolumeTier(product: Product): ProductQuantityTier | null {
+    const active = (product.quantityTiers ?? [])
+      .filter((qt) => qt.isActive)
+      .sort((a, b) => a.minQuantity - b.minQuantity);
+    return active[0] ?? null;
+  }
+
+  /**
+   * Calcula el precio efectivo evaluando la tarifa elegida (T1/T2/T3) frente a las escalas por volumen activas
+   */
+  private resolveEffectivePricing(
+    product: Product,
+    quantity: number,
+    selectedTier: number,
+  ): { unitPrice: number; subtotal: number; appliedVolumeLabel: string | null } {
+    const baseTierPrice = this.getTierPrice(product, selectedTier);
+    const activeVolumeTiers = (product.quantityTiers ?? [])
+      .filter(
+        (qt) =>
+          qt.isActive &&
+          quantity >= qt.minQuantity &&
+          (qt.maxQuantity === null || quantity <= qt.maxQuantity),
+      )
+      .sort((a, b) => b.minQuantity - a.minQuantity);
+
+    const matchedVolume = activeVolumeTiers[0];
+    const volumePrice = matchedVolume ? Number(matchedVolume.tierPrice) : null;
+
+    if (volumePrice !== null && volumePrice < baseTierPrice) {
+      const rangeLabel = `${matchedVolume.minQuantity}${
+        matchedVolume.maxQuantity ? '–' + matchedVolume.maxQuantity : '+'
+      }u`;
+      return {
+        unitPrice: volumePrice,
+        subtotal: Number((quantity * volumePrice).toFixed(2)),
+        appliedVolumeLabel: rangeLabel,
+      };
+    }
+
+    return {
+      unitPrice: baseTierPrice,
+      subtotal: Number((quantity * baseTierPrice).toFixed(2)),
+      appliedVolumeLabel: null,
+    };
   }
 
   addToCart(product: Product, stockItem?: SupplierStock): void {
     this.formErrorMessage.set(null);
 
-    const chosenStock = (stockItem ?? this.getActiveStock(product)) as any;
+    const chosenStock = (stockItem ?? this.getActiveStock(product)) as
+      SupplierStockLegacyCompatible | undefined;
     if (!chosenStock) {
       this.toastService.show('No se pudo identificar el inventario del repuesto.', 'error');
       return;
     }
 
-    // Obtener el UUID del proveedor real (nunca el ID de la fila de stock)
     const supplierId = chosenStock.supplierId || chosenStock.supplier?.id;
     const supplierName =
       chosenStock.supplierName || chosenStock.supplier?.name || 'Proveedor Seleccionado';
@@ -292,17 +345,17 @@ export class CotizadorComponent implements OnInit {
       return;
     }
 
-    const t1 = product.priceTiers.find((t) => t.tier === 1);
-    const price = t1 ? Number(t1.price) : 0;
+    const pricing = this.resolveEffectivePricing(product, 1, 1);
 
     const newItem: CotizadorCartItem = {
       product,
       quantity: 1,
       selectedTier: 1,
       supplierId,
-      unitPrice: price,
-      subtotal: price,
+      unitPrice: pricing.unitPrice,
+      subtotal: pricing.subtotal,
       requiresApproval: false,
+      appliedVolumeLabel: pricing.appliedVolumeLabel,
       selectedSupplierId: supplierId,
       selectedSupplierName: supplierName,
     };
@@ -328,8 +381,16 @@ export class CotizadorComponent implements OnInit {
     this.cart.update((prev) => {
       const updated = [...prev];
       const currentItem = { ...updated[index] };
+      const pricing = this.resolveEffectivePricing(
+        currentItem.product,
+        newQty,
+        currentItem.selectedTier,
+      );
+
       currentItem.quantity = newQty;
-      currentItem.subtotal = Number((currentItem.quantity * currentItem.unitPrice).toFixed(2));
+      currentItem.unitPrice = pricing.unitPrice;
+      currentItem.subtotal = pricing.subtotal;
+      currentItem.appliedVolumeLabel = pricing.appliedVolumeLabel;
       updated[index] = currentItem;
       return updated;
     });
@@ -362,9 +423,11 @@ export class CotizadorComponent implements OnInit {
       const item = { ...updated[itemIndex] };
       const tierObj = item.product.priceTiers.find((t) => t.tier === tierNumber);
       if (tierObj) {
+        const pricing = this.resolveEffectivePricing(item.product, item.quantity, tierNumber);
         item.selectedTier = tierNumber;
-        item.unitPrice = Number(tierObj.price);
-        item.subtotal = Number((item.quantity * item.unitPrice).toFixed(2));
+        item.unitPrice = pricing.unitPrice;
+        item.subtotal = pricing.subtotal;
+        item.appliedVolumeLabel = pricing.appliedVolumeLabel;
         item.requiresApproval = tierNumber === 3;
       }
       updated[itemIndex] = item;
@@ -392,7 +455,6 @@ export class CotizadorComponent implements OnInit {
       return;
     }
 
-    // Validación estricta final de stock antes de enviar al backend
     for (const item of this.cart()) {
       const maxStock = this.getItemStockLimit(item);
       if (item.quantity > maxStock) {
@@ -438,7 +500,7 @@ export class CotizadorComponent implements OnInit {
           this.toastService.show(`Proforma ${created.code} generada exitosamente.`, 'success');
         }
       },
-      error: (err) => {
+      error: (err: { error?: { message?: string } }) => {
         this.formErrorMessage.set(
           err?.error?.message || 'Error al emitir la proforma. Intente nuevamente.',
         );
@@ -469,7 +531,6 @@ export class CotizadorComponent implements OnInit {
   selectCasualCustomer(): void {
     this.isSearchingCustomer.set(true);
 
-    // Buscamos directamente por "00000000" o por "CLIENTES VARIOS"
     this.customersApi.search('00000000', 5).subscribe({
       next: (res) => {
         this.isSearchingCustomer.set(false);
@@ -478,7 +539,6 @@ export class CotizadorComponent implements OnInit {
         if (found && found.id) {
           this.selectCustomer(found);
         } else {
-          // Segundo intento por nombre si no lo ubicó por documento
           this.customersApi.search('CLIENTES VARIOS', 1).subscribe({
             next: (byName) => {
               if (byName && byName.length > 0) {

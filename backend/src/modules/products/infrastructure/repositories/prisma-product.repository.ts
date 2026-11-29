@@ -8,18 +8,36 @@ import type {
   ProductSearchParams,
   SupplierStockInput,
 } from '../../domain/repositories/product.repository.interface.js';
-import { ProductEntity } from '../../domain/entities/product.entity.js';
+import {
+  ProductEntity,
+  type ProductQuantityTierView,
+} from '../../domain/entities/product.entity.js';
 import { PriceTierEntity } from '../../domain/entities/price-tier.entity.js';
 import { SupplierStockEntity } from '../../domain/entities/supplier-stock.entity.js';
 import { Prisma } from '@prisma/client';
+
+const PRODUCT_INCLUDE = {
+  priceTiers: { orderBy: { tier: 'asc' } },
+  quantityTiers: {
+    where: { isActive: true },
+    orderBy: { minQuantity: 'asc' },
+  },
+  stocks: {
+    include: { supplier: { select: { name: true } } },
+  },
+} satisfies Prisma.ProductInclude;
+
+type ProductWithRelations = Prisma.ProductGetPayload<{
+  include: typeof PRODUCT_INCLUDE;
+}>;
 
 @Injectable()
 export class PrismaProductRepository implements IProductRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  private mapToEntity(raw: any): ProductEntity {
+  private mapToEntity(raw: ProductWithRelations): ProductEntity {
     const priceTiers = (raw.priceTiers || []).map(
-      (tier: any) =>
+      (tier) =>
         new PriceTierEntity({
           id: tier.id,
           productId: tier.productId,
@@ -29,8 +47,18 @@ export class PrismaProductRepository implements IProductRepository {
         }),
     );
 
+    const quantityTiers: ProductQuantityTierView[] = (
+      raw.quantityTiers || []
+    ).map((qt) => ({
+      id: qt.id,
+      minQuantity: qt.minQuantity,
+      maxQuantity: qt.maxQuantity,
+      tierPrice: Number(qt.tierPrice),
+      isActive: qt.isActive,
+    }));
+
     const stocks = (raw.stocks || []).map(
-      (stock: any) =>
+      (stock) =>
         new SupplierStockEntity({
           id: stock.id,
           productId: stock.productId,
@@ -61,6 +89,7 @@ export class PrismaProductRepository implements IProductRepository {
       isTaxable: raw.isTaxable ?? true, // <--- Mapear isTaxable
       totalStock,
       priceTiers,
+      quantityTiers,
       stocks,
       createdAt: raw.createdAt,
       updatedAt: raw.updatedAt,
@@ -70,12 +99,7 @@ export class PrismaProductRepository implements IProductRepository {
   async findById(id: string): Promise<ProductEntity | null> {
     const record = await this.prisma.product.findUnique({
       where: { id },
-      include: {
-        priceTiers: { orderBy: { tier: 'asc' } },
-        stocks: {
-          include: { supplier: { select: { name: true } } },
-        },
-      },
+      include: PRODUCT_INCLUDE,
     });
     return record ? this.mapToEntity(record) : null;
   }
@@ -85,12 +109,7 @@ export class PrismaProductRepository implements IProductRepository {
   ): Promise<ProductEntity | null> {
     const record = await this.prisma.product.findUnique({
       where: { internalCode },
-      include: {
-        priceTiers: { orderBy: { tier: 'asc' } },
-        stocks: {
-          include: { supplier: { select: { name: true } } },
-        },
-      },
+      include: PRODUCT_INCLUDE,
     });
     return record ? this.mapToEntity(record) : null;
   }
@@ -128,12 +147,7 @@ export class PrismaProductRepository implements IProductRepository {
     const records = await this.prisma.product.findMany({
       where,
       take: params.limit ?? 20,
-      include: {
-        priceTiers: { orderBy: { tier: 'asc' } },
-        stocks: {
-          include: { supplier: { select: { name: true } } },
-        },
-      },
+      include: PRODUCT_INCLUDE,
       orderBy: { name: 'asc' },
     });
 
@@ -171,12 +185,7 @@ export class PrismaProductRepository implements IProductRepository {
               },
             }),
         },
-        include: {
-          priceTiers: { orderBy: { tier: 'asc' } },
-          stocks: {
-            include: { supplier: { select: { name: true } } },
-          },
-        },
+        include: PRODUCT_INCLUDE,
       });
 
       return this.mapToEntity(created);
@@ -225,12 +234,7 @@ export class PrismaProductRepository implements IProductRepository {
           ...(data.isActive !== undefined && { isActive: data.isActive }),
           ...(data.imageUrl !== undefined && { imageUrl: data.imageUrl }),
         },
-        include: {
-          priceTiers: { orderBy: { tier: 'asc' } },
-          stocks: {
-            include: { supplier: { select: { name: true } } },
-          },
-        },
+        include: PRODUCT_INCLUDE,
       });
 
       return this.mapToEntity(updated);
@@ -269,16 +273,7 @@ export class PrismaProductRepository implements IProductRepository {
   async findByBarcode(barcode: string): Promise<ProductEntity | null> {
     const record = await this.prisma.product.findUnique({
       where: { barcode },
-      include: {
-        priceTiers: { orderBy: { tier: 'asc' } },
-        quantityTiers: {
-          where: { isActive: true },
-          orderBy: { minQuantity: 'asc' },
-        },
-        stocks: {
-          include: { supplier: { select: { name: true } } },
-        },
-      },
+      include: PRODUCT_INCLUDE,
     });
     return record ? this.mapToEntity(record) : null;
   }

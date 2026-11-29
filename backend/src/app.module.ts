@@ -2,9 +2,6 @@ import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ThrottlerModule } from '@nestjs/throttler';
 
-// ❌ Elimina la importación de APP_GUARD
-// import { APP_GUARD } from '@nestjs/core';
-
 import { PrismaModule } from './core/prisma/prisma.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { ProformasModule } from './modules/proformas/proformas.module.js';
@@ -14,6 +11,8 @@ import { SuppliersModule } from './modules/suppliers/suppliers.module.js';
 import { UsersModule } from './modules/users/users.module.js';
 import { SalesModule } from './modules/sales/sales.module.js';
 import { DemoProtectionGuard } from './core/guards/demo-protection.guard.js';
+import { PromotionsModule } from './modules/promotions/promotions.module.js';
+import { ProspectsModule } from './modules/prospects/prospects.module.js';
 
 @Module({
   imports: [
@@ -34,6 +33,8 @@ import { DemoProtectionGuard } from './core/guards/demo-protection.guard.js';
     SuppliersModule,
     UsersModule,
     SalesModule,
+    ProspectsModule,
+    PromotionsModule,
   ],
   providers: [
     {
