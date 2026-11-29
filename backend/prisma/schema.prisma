@@ -50,6 +50,19 @@ enum InvoiceStatus {
   ANULLED
 }
 
+
+enum ReturnCondition {
+  GOOD_CONDITION // Devolución estándar -> regresa a stock vendible
+  DEFECTIVE      // Falla de fábrica -> va a guaranteeStock
+}
+
+enum CreditVoucherStatus {
+  ACTIVE
+  REDEEMED
+  EXPIRED
+}
+
+
 // 1. MODELO USER & ACCESOS
 model User {
   id           String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
@@ -70,6 +83,8 @@ model User {
   createdAt    DateTime             @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime             @updatedAt @db.Timestamptz(6)
 
+  saleReturns       SaleReturn[]         @relation("UserSaleReturns")
+
   @@index([email])
   @@index([profileId])
 }
@@ -87,6 +102,8 @@ model Customer {
   sales          Sale[]
   createdAt      DateTime      @default(now()) @db.Timestamptz(6)
   updatedAt      DateTime      @updatedAt @db.Timestamptz(6)
+  saleReturns    SaleReturn[]
+  creditVouchers CreditVoucher[]
 
   @@index([documentNumber])
 }
@@ -102,7 +119,8 @@ model Product {
   minStock     Int                    @default(5)
   isActive     Boolean                @default(true)
   isTaxable    Boolean                @default(true) // <--- SEMÁFORO FISCAL (true: 🟢 Facturable, false: 🔴 Sin Factura)
-  
+  saleReturnItems   SaleReturnItem[]
+
   priceTiers    PriceTier[]
   quantityTiers ProductQuantityTier[] // <--- ESCALONES POR VOLUMEN
   details       ProformaDetail[]
@@ -130,6 +148,7 @@ model Supplier {
   saleDetails SaleDetail[]
   createdAt   DateTime               @default(now()) @db.Timestamptz(6)
   updatedAt   DateTime               @updatedAt @db.Timestamptz(6)
+  saleReturnItems   SaleReturnItem[]
 
   @@index([ruc])
 }
@@ -299,6 +318,7 @@ model Sale {
   details     SaleDetail[]
   payments    Payment[]
   invoice     Invoice?
+  returns     SaleReturn[]
 
   createdAt   DateTime     @default(now()) @db.Timestamptz(6)
   updatedAt   DateTime     @updatedAt @db.Timestamptz(6)
@@ -382,4 +402,64 @@ model WorkshopProspect {
 
   @@index([phone])
   @@index([createdById])
+}
+
+// 6. DEVOLUCIONES, GARANTÍAS Y VALES (SALDO A FAVOR)
+model SaleReturn {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String            @unique @db.VarChar(30) // DEV-2026-0001
+  saleId        String            @db.Uuid
+  customerId    String            @db.Uuid
+  processedById String            @db.Uuid
+  condition     ReturnCondition
+  reason        String            @db.Text
+  totalRefund   Decimal           @db.Decimal(12, 2)
+  createdAt     DateTime          @default(now()) @db.Timestamptz(6)
+
+  sale          Sale              @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  customer      Customer          @relation(fields: [customerId], references: [id])
+  processedBy   User              @relation("UserSaleReturns", fields: [processedById], references: [id])
+  items         SaleReturnItem[]
+  voucher       CreditVoucher?
+
+  @@index([saleId])
+  @@index([customerId])
+}
+
+model SaleReturnItem {
+  id           String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  saleReturnId String          @db.Uuid
+  productId    String          @db.Uuid
+  supplierId   String          @db.Uuid
+  quantity     Int
+  unitPrice    Decimal         @db.Decimal(12, 2)
+  subtotal     Decimal         @db.Decimal(12, 2)
+  condition    ReturnCondition
+
+  saleReturn   SaleReturn      @relation(fields: [saleReturnId], references: [id], onDelete: Cascade)
+  product      Product         @relation(fields: [productId], references: [id])
+  supplier     Supplier        @relation(fields: [supplierId], references: [id])
+
+  @@index([saleReturnId])
+  @@index([productId])
+}
+
+model CreditVoucher {
+  id             String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code           String              @unique @db.VarChar(30) // VALE-2026-0001
+  saleReturnId   String              @unique @db.Uuid
+  customerId     String              @db.Uuid
+  amount         Decimal             @db.Decimal(12, 2)
+  status         CreditVoucherStatus @default(ACTIVE)
+  redeemedSaleId String?             @db.Uuid
+  redeemedAt     DateTime?           @db.Timestamptz(6)
+  expiresAt      DateTime            @db.Timestamptz(6)
+  createdAt      DateTime            @default(now()) @db.Timestamptz(6)
+
+  saleReturn     SaleReturn          @relation(fields: [saleReturnId], references: [id], onDelete: Cascade)
+  customer       Customer            @relation(fields: [customerId], references: [id])
+
+  @@index([code])
+  @@index([customerId])
+  @@index([status])
 }

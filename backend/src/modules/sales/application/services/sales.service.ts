@@ -165,14 +165,60 @@ export class SalesService {
 
     grandTotal = Number(grandTotal.toFixed(2));
 
-    // 1. Validación de cuadre de caja global
+    // Validar Vale de Saldo a Favor (si se aplicó en caja)
+    let appliedVoucher: { id: string; code: string; amount: number } | null =
+      null;
+    if (dto.voucherCode?.trim()) {
+      const normalizedCode = dto.voucherCode.trim().toUpperCase();
+      const voucher = await this.prisma.creditVoucher.findUnique({
+        where: { code: normalizedCode },
+      });
+
+      if (!voucher) {
+        throw new NotFoundException(`El vale ${normalizedCode} no existe.`);
+      }
+      if (voucher.status !== 'ACTIVE') {
+        throw new BadRequestException(
+          `El vale ${normalizedCode} ya fue canjeado o expiró.`,
+        );
+      }
+      if (voucher.expiresAt < new Date()) {
+        await this.prisma.creditVoucher.update({
+          where: { id: voucher.id },
+          data: { status: 'EXPIRED' },
+        });
+        throw new BadRequestException(
+          `El vale ${normalizedCode} se encuentra vencido.`,
+        );
+      }
+
+      const voucherAmount = Number(voucher.amount);
+      if (voucherAmount > grandTotal + 0.01) {
+        throw new BadRequestException(
+          `El saldo del vale (S/ ${voucherAmount.toFixed(2)}) supera el total de la compra (S/ ${grandTotal.toFixed(2)}). Agrega más productos para cubrir el vale.`,
+        );
+      }
+
+      appliedVoucher = {
+        id: voucher.id,
+        code: voucher.code,
+        amount: voucherAmount,
+      };
+    }
+
+    const voucherDiscount = appliedVoucher ? appliedVoucher.amount : 0;
+    const netPayableByCustomer = Number(
+      Math.max(0, grandTotal - voucherDiscount).toFixed(2),
+    );
+
+    // 1. Validación de cuadre de caja global (Pagos directos + Vale aplicado = Total Venta)
     const totalPayments = dto.payments.reduce(
       (acc, p) => acc + Number(p.amount),
       0,
     );
-    if (Math.abs(totalPayments - grandTotal) > 0.05) {
+    if (Math.abs(totalPayments - netPayableByCustomer) > 0.05) {
       throw new BadRequestException(
-        `El pago ingresado (S/ ${totalPayments.toFixed(2)}) no coincide con el total de la venta (S/ ${grandTotal.toFixed(2)}).`,
+        `El pago ingresado (S/ ${totalPayments.toFixed(2)}) + Vale (S/ ${voucherDiscount.toFixed(2)}) no coincide con el total de la venta (S/ ${grandTotal.toFixed(2)}).`,
       );
     }
 
@@ -221,22 +267,41 @@ export class SalesService {
       }
     }
 
+    const voucherNote = appliedVoucher
+      ? `[VALE CANJEADO: ${appliedVoucher.code} por S/ ${appliedVoucher.amount.toFixed(2)}]`
+      : null;
+    const combinedNotes =
+      [dto.notes, voucherNote].filter(Boolean).join(' | ') || undefined;
+
     if (!requiresSplit) {
-      return this.processSingleSale({
+      const createdSale = await this.processSingleSale({
         items: processedItems,
         payments: dto.payments,
         invoiceType: dto.invoiceType,
         customer,
         sellerId,
         proformaId: dto.proformaId,
-        notes: dto.notes,
+        notes: combinedNotes,
       });
+
+      if (appliedVoucher) {
+        await this.prisma.creditVoucher.update({
+          where: { id: appliedVoucher.id },
+          data: {
+            status: 'REDEEMED',
+            redeemedAt: new Date(),
+            redeemedSaleId: createdSale.id,
+          },
+        });
+      }
+
+      return createdSale;
     }
 
     const internalTotal = Number((grandTotal - fiscalTotal).toFixed(2));
     const { fiscalPayments, internalPayments } = this.splitPaymentsByAmount(
       dto.payments,
-      fiscalTotal,
+      Math.max(0, Number((fiscalTotal - voucherDiscount).toFixed(2))),
       internalTotal,
     );
 
@@ -248,12 +313,23 @@ export class SalesService {
       sellerId,
       proformaId: dto.proformaId,
       notes: [
-        dto.notes,
+        combinedNotes,
         `[DESGLOSE FISCAL 🟢] Parte facturable de orden mixta (Total operación: S/ ${grandTotal.toFixed(2)})`,
       ]
         .filter(Boolean)
         .join(' | '),
     });
+
+    if (appliedVoucher) {
+      await this.prisma.creditVoucher.update({
+        where: { id: appliedVoucher.id },
+        data: {
+          status: 'REDEEMED',
+          redeemedAt: new Date(),
+          redeemedSaleId: fiscalSale.id,
+        },
+      });
+    }
 
     const internalSale = await this.processSingleSale({
       items: nonTaxableItems,

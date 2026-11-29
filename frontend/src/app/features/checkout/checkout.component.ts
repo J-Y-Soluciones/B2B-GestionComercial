@@ -431,6 +431,8 @@ export class CheckoutComponent implements OnInit {
   processSale(payment: {
     type: InvoiceType;
     method: PaymentMethod;
+    netAmount: number;
+    voucherCode?: string;
     receivedAmount?: number;
     changeAmount?: number;
     operationCode?: string;
@@ -440,6 +442,7 @@ export class CheckoutComponent implements OnInit {
       proformaId: this.proformaId(),
       customerId: this.customerId(),
       invoiceType: payment.type,
+      voucherCode: payment.voucherCode,
       items: this.items().map((i) => ({
         productId: i.productId,
         supplierId: i.supplierId,
@@ -450,7 +453,7 @@ export class CheckoutComponent implements OnInit {
       payments: [
         {
           method: payment.method,
-          amount: this.totalAmount(),
+          amount: payment.netAmount,
           receivedAmount: payment.receivedAmount,
           changeAmount: payment.changeAmount,
           operationCode: payment.operationCode,

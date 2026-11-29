@@ -1,29 +1,59 @@
 import { Injectable, inject } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpParams } from '@angular/common/http';
 import { Observable } from 'rxjs';
-import type { Sale, CreateSalePayload } from '../models/sale.model';
+import type {
+  Sale,
+  CreateSalePayload,
+  SaleReturn,
+  CreateSaleReturnPayload,
+  CreditVoucher,
+} from '../models/sale.model';
 import { environment } from '../../../environments/environment.development';
 
 @Injectable({
-    providedIn: 'root'
+  providedIn: 'root',
 })
 export class SalesApiService {
-    private readonly http = inject(HttpClient);
-    private readonly baseUrl = `${environment.apiUrl}/sales`;
+  private readonly http = inject(HttpClient);
+  private readonly baseUrl = `${environment.apiUrl}/sales`;
 
-    createSale(payload: CreateSalePayload): Observable<Sale> {
-        return this.http.post<Sale>(this.baseUrl, payload);
-    }
+  createSale(payload: CreateSalePayload): Observable<Sale> {
+    return this.http.post<Sale>(this.baseUrl, payload);
+  }
 
-    getAll(): Observable<Sale[]> {
-        return this.http.get<Sale[]>(this.baseUrl);
-    }
+  getAll(): Observable<Sale[]> {
+    return this.http.get<Sale[]>(this.baseUrl);
+  }
 
-    getById(id: string): Observable<Sale> {
-        return this.http.get<Sale>(`${this.baseUrl}/${id}`);
-    }
+  getById(id: string): Observable<Sale> {
+    return this.http.get<Sale>(`${this.baseUrl}/${id}`);
+  }
 
-    cancelSale(saleId: string, reason: string): Observable<Sale> {
-        return this.http.post<Sale>(`${this.baseUrl}/${saleId}/cancel`, { reason });
+  cancelSale(saleId: string, reason: string): Observable<Sale> {
+    return this.http.post<Sale>(`${this.baseUrl}/${saleId}/cancel`, { reason });
+  }
+
+  createReturn(saleId: string, payload: CreateSaleReturnPayload): Observable<SaleReturn> {
+    return this.http.post<SaleReturn>(`${this.baseUrl}/${saleId}/returns`, payload);
+  }
+
+  getReturnsHistory(): Observable<SaleReturn[]> {
+    return this.http.get<SaleReturn[]>(`${this.baseUrl}/returns/history`);
+  }
+  getActiveVouchers(customerId?: string): Observable<CreditVoucher[]> {
+    let params = new HttpParams();
+    if (customerId) {
+      params = params.set('customerId', customerId);
     }
+    return this.http.get<CreditVoucher[]>(`${this.baseUrl}/vouchers/active`, { params });
+  }
+
+  redeemVoucher(code: string, saleId?: string): Observable<CreditVoucher> {
+    return this.http.post<CreditVoucher>(
+      `${this.baseUrl}/vouchers/${encodeURIComponent(code)}/redeem`,
+      {
+        saleId,
+      },
+    );
+  }
 }
