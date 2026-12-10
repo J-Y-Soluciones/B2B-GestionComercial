@@ -1,25 +1,50 @@
-import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
+import {
+  Injectable,
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+} from '@nestjs/common';
 
 @Injectable()
 export class DemoProtectionGuard implements CanActivate {
-    canActivate(context: ExecutionContext): boolean {
-        const isDemo = process.env.IS_DEMO_MODE === 'true';
-        if (!isDemo) return true;
+  canActivate(context: ExecutionContext): boolean {
+    const isDemo =
+      process.env['IS_DEMO_MODE'] === 'true' ||
+      process.env['DEMO_MODE'] === 'true';
 
-        const req = context.switchToHttp().getRequest();
-        const method = req.method;
-        const path = req.url;
+    if (!isDemo) return true;
 
-        // Permitir flujo comercial completo: GET, POST (crear proformas, simular ventas, agregar clientes)
-        // Bloquear acciones destructivas o cambios de usuarios/perfiles en la demo
-        if (method === 'DELETE') {
-            throw new ForbiddenException('La eliminación de registros está deshabilitada en la versión Demo.');
-        }
+    const req = context.switchToHttp().getRequest<{
+      method: string;
+      url: string;
+    }>();
+    const method = req.method;
+    const path = req.url.toLowerCase();
 
-        if ((method === 'PUT' || method === 'PATCH') && path.includes('/users')) {
-            throw new ForbiddenException('No está permitido modificar usuarios ni credenciales en la versión Demo.');
-        }
-
-        return true;
+    // 1. Bloquear toda eliminación física o lógica en modo Demo
+    if (method === 'DELETE') {
+      throw new ForbiddenException(
+        'La eliminación de registros está deshabilitada en la versión Demo.',
+      );
     }
+
+    // 2. Bloquear creación, edición o cambio de estado de usuarios y perfiles
+    if (
+      (method === 'POST' || method === 'PUT' || method === 'PATCH') &&
+      (path.includes('/users') || path.includes('/profiles'))
+    ) {
+      throw new ForbiddenException(
+        'La gestión de usuarios y perfiles está deshabilitada en la versión Demo.',
+      );
+    }
+
+    // 3. Evitar que cambien las contraseñas de las cuentas públicas de Demo
+    if (method === 'POST' && path.includes('/auth/reset-password')) {
+      throw new ForbiddenException(
+        'El restablecimiento de contraseñas está deshabilitado en la versión Demo.',
+      );
+    }
+
+    return true;
+  }
 }

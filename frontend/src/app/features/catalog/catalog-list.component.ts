@@ -1,6 +1,16 @@
 // src/app/features/catalog/catalog-list.component.ts
-import { Component, OnInit, HostListener, inject, signal, computed } from '@angular/core';
+import {
+  Component,
+  OnInit,
+  HostListener,
+  DestroyRef,
+  inject,
+  signal,
+  computed,
+  ChangeDetectionStrategy,
+} from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ProductsApiService } from '../../core/api/products-api.service';
 import { SuppliersApiService, type SupplierItem } from '../../core/api/suppliers-api.service';
 import { AuthService } from '../../core/services/auth.service';
@@ -19,6 +29,7 @@ import type { Product } from '../../core/models/product.model';
 @Component({
   selector: 'app-catalog-list',
   standalone: true,
+  changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     CommonModule,
     CatalogHeaderComponent,
@@ -89,6 +100,7 @@ export class CatalogListComponent implements OnInit {
   private readonly suppliersApi = inject(SuppliersApiService);
   private readonly authService = inject(AuthService);
   private readonly toast = inject(ToastService);
+  private readonly destroyRef = inject(DestroyRef);
 
   products = signal<Product[]>([]);
   suppliers = signal<SupplierItem[]>([]);
@@ -99,7 +111,7 @@ export class CatalogListComponent implements OnInit {
   searchQuery = signal('');
   selectedCategory = signal('Todas las Líneas');
 
-  baseCategories = [
+  readonly baseCategories = [
     'Frenos',
     'Suspensión & Dirección',
     'Motor & Culata',
@@ -161,6 +173,19 @@ export class CatalogListComponent implements OnInit {
 
   @HostListener('window:keydown', ['$event'])
   handleShortcuts(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      if (this.selectedProductForStock()) {
+        this.selectedProductForStock.set(null);
+        return;
+      }
+      if (this.isProductModalOpen()) {
+        this.closeProductModal();
+        return;
+      }
+    }
+
+    if (this.isProductModalOpen() || this.selectedProductForStock()) return;
+
     if (event.key === 'F4' && this.canManageStock()) {
       event.preventDefault();
       this.openCreateModal();
@@ -177,21 +202,30 @@ export class CatalogListComponent implements OnInit {
 
   loadProducts(): void {
     this.isLoading.set(true);
-    this.productsApi.search({ limit: 100 }).subscribe({
-      next: (res) => {
-        this.products.set(res);
-        this.isLoading.set(false);
-      },
-      error: () => this.isLoading.set(false),
-    });
+    this.productsApi
+      .search({ limit: 100 })
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (res) => {
+          this.products.set(res);
+          this.isLoading.set(false);
+        },
+        error: () => {
+          this.isLoading.set(false);
+          this.toast.show('No se pudo cargar el catálogo de productos.', 'error');
+        },
+      });
   }
 
   loadSuppliers(): void {
     if (!this.canManageStock()) return;
-    this.suppliersApi.getAll().subscribe({
-      next: (res) => this.suppliers.set(res),
-      error: () => {},
-    });
+    this.suppliersApi
+      .getAll()
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (res) => this.suppliers.set(res),
+        error: () => this.toast.show('No se pudieron cargar los proveedores.', 'error'),
+      });
   }
 
   openCreateModal(): void {
@@ -214,24 +248,27 @@ export class CatalogListComponent implements OnInit {
     if (!prod || !event.supplierId) return;
 
     this.isSavingStock.set(true);
-    this.productsApi.setSupplierStock(prod.id, event).subscribe({
-      next: () => {
-        this.isSavingStock.set(false);
-        this.toast.show(`Existencias actualizadas para "${prod.name}".`, 'success');
-        this.selectedProductForStock.set(null);
-        this.loadProducts();
-      },
-      error: (err) => {
-        this.isSavingStock.set(false);
-        this.toast.show(err?.error?.message || 'Error al actualizar existencias.', 'error');
-      },
-    });
+    this.productsApi
+      .setSupplierStock(prod.id, event)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: () => {
+          this.isSavingStock.set(false);
+          this.toast.show(`Existencias actualizadas para "${prod.name}".`, 'success');
+          this.selectedProductForStock.set(null);
+          this.loadProducts();
+        },
+        error: (err) => {
+          this.isSavingStock.set(false);
+          this.toast.show(err?.error?.message || 'Error al actualizar existencias.', 'error');
+        },
+      });
   }
 
   handleProductSave(data: ProductFormData): void {
     const editing = this.selectedProductForEdit();
 
-    const payload: any = {
+    const payload: Record<string, unknown> = {
       internalCode: data.internalCode.trim().toUpperCase(),
       barcode: data.barcode?.trim() || undefined,
       isTaxable: data.isTaxable,
@@ -248,7 +285,7 @@ export class CatalogListComponent implements OnInit {
     };
 
     if (!editing && data.initialSupplierId) {
-      payload.stocks = [
+      payload['stocks'] = [
         {
           supplierId: data.initialSupplierId,
           supplierSku: data.initialSku?.trim() || undefined,
@@ -263,7 +300,7 @@ export class CatalogListComponent implements OnInit {
       ? this.productsApi.update(editing.id, payload)
       : this.productsApi.create(payload);
 
-    request$.subscribe({
+    request$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: () => {
         this.isSavingProduct.set(false);
         this.toast.show(

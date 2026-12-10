@@ -5,23 +5,49 @@ import { AppModule } from './app.module.js';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
+  const isProduction = process.env['NODE_ENV'] === 'production';
+
   const app = await NestFactory.create(AppModule);
 
   app.use(helmet());
+
+  // Construir lista blanca estricta de orígenes permitidos
+  const rawOrigins = [
+    process.env['FRONTEND_URL'],
+    ...(process.env['CORS_ORIGINS']?.split(',') ?? []),
+  ]
+    .map((o) => o?.trim().replace(/\/$/, ''))
+    .filter((o): o is string => Boolean(o));
+
+  const allowedOrigins = new Set<string>(rawOrigins);
 
   app.enableCors({
     origin: (
       origin: string | undefined,
       callback: (err: Error | null, allow?: boolean) => void,
     ) => {
+      // Peticiones server-to-server o herramientas sin header Origin
       if (!origin) return callback(null, true);
 
-      if (origin.includes('localhost') || origin.endsWith('.vercel.app')) {
+      const normalizedOrigin = origin.replace(/\/$/, '');
+
+      if (allowedOrigins.has(normalizedOrigin)) {
         return callback(null, true);
       }
 
-      callback(new Error('Bloqueado por CORS'));
+      // Permitir localhost solo en desarrollo/pruebas locales
+      if (
+        !isProduction &&
+        /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalizedOrigin)
+      ) {
+        return callback(null, true);
+      }
+
+      logger.warn(`Origen bloqueado por CORS: ${origin}`);
+      callback(new Error('Origen no autorizado por política CORS'));
     },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
     credentials: true,
   });
 
@@ -35,6 +61,8 @@ async function bootstrap() {
 
   const PORT = process.env['PORT'] || 3000;
   await app.listen(PORT, '0.0.0.0');
-  logger.log(`Servidor escuchando en: http://localhost:${PORT}`);
+  logger.log(
+    `Servidor escuchando en: http://localhost:${PORT} (NODE_ENV=${process.env['NODE_ENV'] || 'development'})`,
+  );
 }
 bootstrap();

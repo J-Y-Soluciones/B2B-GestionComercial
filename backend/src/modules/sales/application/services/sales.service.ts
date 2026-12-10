@@ -2,6 +2,7 @@
 import {
   Injectable,
   Inject,
+  Optional,
   BadRequestException,
   NotFoundException,
 } from '@nestjs/common';
@@ -10,6 +11,7 @@ import type { ISalesRepository } from '../../domain/repositories/sales.repositor
 import type { CreateSaleDto } from '../dtos/create-sale.dto.js';
 import { PrismaService } from '../../../../core/prisma/prisma.service.js';
 import { NubefactService } from '../../infrastructure/services/nubefact.service.js';
+import { PricingCalculatorService } from '../../../../core/pricing/pricing-calculator.service.js';
 import { ProformaStatus } from '@prisma/client';
 
 @Injectable()
@@ -19,6 +21,7 @@ export class SalesService {
     private readonly salesRepo: ISalesRepository,
     private readonly prisma: PrismaService,
     private readonly nubefactService: NubefactService,
+    @Optional() private readonly pricingCalculator?: PricingCalculatorService,
   ) {}
 
   async createSale(dto: CreateSaleDto, sellerId: string) {
@@ -89,81 +92,27 @@ export class SalesService {
       }
     }
 
-    // PROTECCIÓN H01 & H08: Obtener precios oficiales, escalas por volumen y condición fiscal
-    const productIds = dto.items.map((i) => i.productId);
-    const productsInDb = await this.prisma.product.findMany({
-      where: { id: { in: productIds } },
-      include: {
-        priceTiers: true,
-        quantityTiers: {
-          where: { isActive: true },
-          orderBy: { minQuantity: 'desc' },
-        },
-      },
-    });
+    // PROTECCIÓN H01 & H08: Precios oficiales, escalas por volumen y condición fiscal centralizados
+    const calculator =
+      this.pricingCalculator ?? new PricingCalculatorService(this.prisma);
 
-    const productMap = new Map(productsInDb.map((p) => [p.id, p]));
+    const { items: calculatedItems, grandTotal } =
+      await calculator.calculateItemsPricing(dto.items, {
+        overridePricesMap: dto.proformaId ? proformaDetailPriceMap : undefined,
+      });
 
-    let grandTotal = 0;
-    const processedItems = dto.items.map((item) => {
-      const product = productMap.get(item.productId);
-      if (!product) {
-        throw new BadRequestException(
-          `El repuesto con ID ${item.productId} no existe.`,
-        );
-      }
-
-      if (!product.isActive) {
-        throw new BadRequestException(
-          `El producto "${product.name}" se encuentra inactivo y no puede ser vendido.`,
-        );
-      }
-
-      const tierConfig = product.priceTiers.find(
-        (t) => t.tier === item.priceTier,
-      );
-      if (!tierConfig) {
-        throw new BadRequestException(
-          `El producto "${product.name}" no tiene configurado el nivel de precio ${item.priceTier}.`,
-        );
-      }
-
-      const baseTierPrice = Number(tierConfig.price);
-
-      // Si viene de una proforma, usar el precio oficial pactado en la proforma;
-      // si es venta directa, evaluar si aplica escala por volumen activa
-      let officialUnitPrice = baseTierPrice;
-      if (dto.proformaId && proformaDetailPriceMap.has(item.productId)) {
-        officialUnitPrice = proformaDetailPriceMap.get(item.productId)!;
-      } else {
-        const matchedVolumeTier = product.quantityTiers.find(
-          (qt) =>
-            item.quantity >= qt.minQuantity &&
-            (qt.maxQuantity === null || item.quantity <= qt.maxQuantity),
-        );
-        const volumePrice = matchedVolumeTier
-          ? Number(matchedVolumeTier.tierPrice)
-          : null;
-        if (volumePrice !== null && volumePrice < baseTierPrice) {
-          officialUnitPrice = volumePrice;
-        }
-      }
-
-      const lineTotal = Number((officialUnitPrice * item.quantity).toFixed(2));
-      grandTotal += lineTotal;
-
+    const processedItems = dto.items.map((originalItem, idx) => {
+      const calc = calculatedItems[idx];
       return {
-        ...item,
-        internalCode: product.internalCode,
-        productName: product.name,
-        isTaxable: product.isTaxable ?? true,
-        unitPrice: officialUnitPrice,
+        ...originalItem,
+        internalCode: calc.internalCode,
+        productName: calc.productName,
+        isTaxable: calc.isTaxable,
+        unitPrice: calc.unitPrice,
         costPrice: 0,
-        subtotal: lineTotal,
+        subtotal: calc.subtotal,
       };
     });
-
-    grandTotal = Number(grandTotal.toFixed(2));
 
     // Validar Vale de Saldo a Favor (si se aplicó en caja)
     let appliedVoucher: { id: string; code: string; amount: number } | null =
@@ -284,16 +233,11 @@ export class SalesService {
         notes: combinedNotes,
       });
 
-      if (appliedVoucher) {
-        await this.prisma.creditVoucher.update({
-          where: { id: appliedVoucher.id },
-          data: {
-            status: 'REDEEMED',
-            redeemedAt: new Date(),
-            redeemedSaleId: createdSale.id,
-          },
-        });
-      }
+      await this.finalizeSaleSideEffects({
+        saleId: createdSale.id,
+        voucherId: appliedVoucher?.id,
+        proformaId: dto.proformaId,
+      });
 
       return createdSale;
     }
@@ -320,16 +264,11 @@ export class SalesService {
         .join(' | '),
     });
 
-    if (appliedVoucher) {
-      await this.prisma.creditVoucher.update({
-        where: { id: appliedVoucher.id },
-        data: {
-          status: 'REDEEMED',
-          redeemedAt: new Date(),
-          redeemedSaleId: fiscalSale.id,
-        },
-      });
-    }
+    await this.finalizeSaleSideEffects({
+      saleId: fiscalSale.id,
+      voucherId: appliedVoucher?.id,
+      proformaId: dto.proformaId,
+    });
 
     const internalSale = await this.processSingleSale({
       items: nonTaxableItems,
@@ -351,6 +290,40 @@ export class SalesService {
       wasSplit: true,
       splitInternalSale: internalSale,
     };
+  }
+
+  private async finalizeSaleSideEffects(params: {
+    saleId: string;
+    voucherId?: string;
+    proformaId?: string | null;
+  }) {
+    const ops: Promise<unknown>[] = [];
+
+    if (params.voucherId) {
+      ops.push(
+        this.prisma.creditVoucher.update({
+          where: { id: params.voucherId },
+          data: {
+            status: 'REDEEMED',
+            redeemedAt: new Date(),
+            redeemedSaleId: params.saleId,
+          },
+        }),
+      );
+    }
+
+    if (params.proformaId) {
+      ops.push(
+        this.prisma.proforma.update({
+          where: { id: params.proformaId },
+          data: { status: ProformaStatus.CONVERTED },
+        }),
+      );
+    }
+
+    if (ops.length > 0) {
+      await Promise.all(ops);
+    }
   }
 
   private async processSingleSale(params: {
@@ -435,7 +408,7 @@ export class SalesService {
       errorMessage = nfResponse.errorMessage || null;
     }
 
-    const sale = await this.salesRepo.executeSaleTransaction({
+    return this.salesRepo.executeSaleTransaction({
       code,
       proformaId: params.proformaId,
       customerId: params.customer.id,
@@ -458,15 +431,6 @@ export class SalesService {
         errorMessage,
       },
     });
-
-    if (params.proformaId) {
-      await this.prisma.proforma.update({
-        where: { id: params.proformaId },
-        data: { status: ProformaStatus.CONVERTED },
-      });
-    }
-
-    return sale;
   }
 
   private splitPaymentsByAmount(

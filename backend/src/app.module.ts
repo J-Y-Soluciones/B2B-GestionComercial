@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
-import { ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 
 import { PrismaModule } from './core/prisma/prisma.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
@@ -13,6 +14,7 @@ import { SalesModule } from './modules/sales/sales.module.js';
 import { DemoProtectionGuard } from './core/guards/demo-protection.guard.js';
 import { PromotionsModule } from './modules/promotions/promotions.module.js';
 import { ProspectsModule } from './modules/prospects/prospects.module.js';
+import { PricingModule } from './core/pricing/pricing.module.js';
 
 @Module({
   imports: [
@@ -21,6 +23,7 @@ import { ProspectsModule } from './modules/prospects/prospects.module.js';
     }),
     ThrottlerModule.forRoot([
       {
+        name: 'default',
         ttl: 60000,
         limit: 100,
       },
@@ -35,10 +38,16 @@ import { ProspectsModule } from './modules/prospects/prospects.module.js';
     SalesModule,
     ProspectsModule,
     PromotionsModule,
+    PrismaModule,
+    PricingModule,
   ],
   providers: [
     {
-      provide: 'APP_GUARD', // Usa el string directamente
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+    {
+      provide: APP_GUARD,
       useClass: DemoProtectionGuard,
     },
   ],
