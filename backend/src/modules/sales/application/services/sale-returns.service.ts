@@ -82,6 +82,33 @@ export class SaleReturnsService {
   }
 
   async createReturn(saleId: string, dto: CreateSaleReturnDto, userId: string) {
+    const MAX_RETRIES = 3;
+
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        return await this.executeCreateReturnTx(saleId, dto, userId);
+      } catch (error: unknown) {
+        const isUniqueCollision =
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002';
+
+        if (isUniqueCollision && attempt < MAX_RETRIES) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    throw new BadRequestException(
+      'No se pudo generar un correlativo único para la devolución. Intente nuevamente.',
+    );
+  }
+
+  private async executeCreateReturnTx(
+    saleId: string,
+    dto: CreateSaleReturnDto,
+    userId: string,
+  ) {
     return this.prisma.$transaction(async (tx) => {
       const sale = await tx.sale.findUnique({
         where: { id: saleId },
@@ -181,8 +208,15 @@ export class SaleReturnsService {
       }
 
       const year = new Date().getFullYear();
-      const returnCount = await tx.saleReturn.count();
-      const returnCode = `DEV-${year}-${String(returnCount + 1).padStart(4, '0')}`;
+      const lastReturn = await tx.saleReturn.findFirst({
+        where: { code: { startsWith: `DEV-${year}-` } },
+        orderBy: { code: 'desc' },
+        select: { code: true },
+      });
+      const lastReturnSeq = lastReturn
+        ? Number(lastReturn.code.split('-').pop() || 0)
+        : 0;
+      const returnCode = `DEV-${year}-${String(lastReturnSeq + 1).padStart(4, '0')}`;
 
       const shouldGenerateVoucher = dto.generateVoucher ?? true;
 
@@ -219,8 +253,15 @@ export class SaleReturnsService {
 
       let createdVoucher = null;
       if (shouldGenerateVoucher && totalRefund > 0) {
-        const voucherCount = await tx.creditVoucher.count();
-        const voucherCode = `VALE-${year}-${String(voucherCount + 1).padStart(4, '0')}`;
+        const lastVoucher = await tx.creditVoucher.findFirst({
+          where: { code: { startsWith: `VALE-${year}-` } },
+          orderBy: { code: 'desc' },
+          select: { code: true },
+        });
+        const lastVoucherSeq = lastVoucher
+          ? Number(lastVoucher.code.split('-').pop() || 0)
+          : 0;
+        const voucherCode = `VALE-${year}-${String(lastVoucherSeq + 1).padStart(4, '0')}`;
         const expiresAt = new Date();
         expiresAt.setDate(expiresAt.getDate() + 90); // Vigencia 90 días
 

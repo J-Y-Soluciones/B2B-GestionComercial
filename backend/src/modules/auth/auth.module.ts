@@ -2,6 +2,7 @@
 import { Module, Global } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
+import { ConfigService } from '@nestjs/config';
 import { AuthController } from './infrastructure/controllers/auth.controller.js';
 import { AuthService } from './application/services/auth.service.js';
 import { JwtStrategy } from './infrastructure/strategies/jwt.strategy.js';
@@ -15,9 +16,20 @@ import { MailService } from '../../core/mail/mail.service.js';
   imports: [
     PrismaModule,
     PassportModule.register({ defaultStrategy: 'jwt' }),
-    JwtModule.register({
-      secret: process.env['JWT_SECRET'] || 'vortex-yolti-super-secret-key-2024',
-      signOptions: { expiresIn: '8h' },
+    JwtModule.registerAsync({
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => {
+        const secret = configService.get<string>('JWT_SECRET')?.trim();
+        if (!secret || secret.length < 32) {
+          throw new Error(
+            'FATAL: La variable de entorno JWT_SECRET es obligatoria y debe tener al menos 32 caracteres.',
+          );
+        }
+        return {
+          secret,
+          signOptions: { expiresIn: '8h' },
+        };
+      },
     }),
   ],
   controllers: [AuthController],

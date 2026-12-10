@@ -1,25 +1,47 @@
 // backend/src/core/mail/mail.service.ts
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
-  private readonly apiKey = process.env['BREVO_API_KEY'];
-  private readonly fromEmail =
-    process.env['MAIL_FROM_EMAIL'] || 'soporte@vortexyolti.com';
-  private readonly fromName =
-    process.env['MAIL_FROM_NAME'] || 'VortexYolTI Soporte';
-  private readonly frontendUrl =
-    process.env['FRONTEND_URL'] || 'http://localhost:4200';
+
+  constructor(@Optional() private readonly configService?: ConfigService) {}
+
+  private getConfig(key: string, fallback = ''): string {
+    return (
+      this.configService?.get<string>(key) ??
+      process.env[key] ??
+      fallback
+    ).trim();
+  }
 
   async sendPasswordResetEmail(email: string, token: string): Promise<void> {
-    const resetUrl = `${this.frontendUrl}/reset-password?token=${token}`;
+    const apiKey = this.getConfig('BREVO_API_KEY');
+    const fromEmail = this.getConfig(
+      'MAIL_FROM_EMAIL',
+      'soporte@vortexyolti.com',
+    );
+    const fromName = this.getConfig('MAIL_FROM_NAME', 'VortexYolTI Soporte');
+    const frontendUrl = this.getConfig(
+      'FRONTEND_URL',
+      'http://localhost:4200',
+    ).replace(/\/$/, '');
+    const isProduction = this.getConfig('NODE_ENV') === 'production';
 
-    // Si no se ha configurado la API Key de Brevo en entorno local, emitir advertencia en consola
-    if (!this.apiKey || this.apiKey.includes('tu-api-key')) {
-      this.logger.warn(
-        `[BREVO MOCK] No hay BREVO_API_KEY configurada. URL de recuperación para ${email}: ${resetUrl}`,
-      );
+    const resetUrl = `${frontendUrl}/reset-password?token=${token}`;
+
+    // Si no se ha configurado la API Key de Brevo, nunca exponer el token completo en logs
+    if (!apiKey || apiKey.includes('tu-api-key')) {
+      if (isProduction) {
+        this.logger.error(
+          `[BREVO] BREVO_API_KEY no configurada en producción. No se pudo enviar recuperación a ${email}.`,
+        );
+      } else {
+        this.logger.warn(
+          `[BREVO MOCK] BREVO_API_KEY no configurada. Envío simulado para ${email} (ruta: /reset-password?token=***${token.slice(-6)}).`,
+        );
+      }
       return;
     }
 
@@ -35,7 +57,7 @@ export class MailService {
           .title { font-size: 20px; font-weight: 800; color: #0f172a; margin-top: 8px; margin-bottom: 12px; }
           .text { font-size: 14px; color: #475569; line-height: 1.6; margin-bottom: 24px; }
           .btn { display: inline-block; background-color: #065f46; color: #ffffff !important; font-size: 13px; font-weight: bold; text-decoration: none; padding: 12px 24px; border-radius: 12px; }
-          .footer { margin-top: 32px; pt-16 border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; font-family: monospace; text-align: center; }
+          .footer { margin-top: 32px; padding-top: 16px; border-top: 1px solid #f1f5f9; font-size: 11px; color: #94a3b8; font-family: monospace; text-align: center; }
         </style>
       </head>
       <body>
@@ -58,11 +80,11 @@ export class MailService {
         method: 'POST',
         headers: {
           accept: 'application/json',
-          'api-key': this.apiKey,
+          'api-key': apiKey,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          sender: { name: this.fromName, email: this.fromEmail },
+          sender: { name: fromName, email: fromEmail },
           to: [{ email }],
           subject: 'Restablecimiento de Contraseña - VortexYolTI',
           htmlContent,

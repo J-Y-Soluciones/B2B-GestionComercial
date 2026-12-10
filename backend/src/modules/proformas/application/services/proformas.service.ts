@@ -2,6 +2,7 @@
 import {
   Injectable,
   Inject,
+  Optional,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
@@ -15,6 +16,7 @@ import { CreateProformaDto } from '../dtos/create-proforma.dto.js';
 import { ProformaStatus } from '@prisma/client';
 import { ProformaPdfService } from './proforma-pdf.service.js';
 import { PrismaService } from '../../../../core/prisma/prisma.service.js';
+import { PricingCalculatorService } from '../../../../core/pricing/pricing-calculator.service.js';
 
 @Injectable()
 export class ProformaService {
@@ -25,6 +27,7 @@ export class ProformaService {
     private readonly proformaRepository: IProformaRepository,
     private readonly proformaPdfService: ProformaPdfService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly pricingCalculator?: PricingCalculatorService,
   ) {}
 
   async create(
@@ -37,83 +40,25 @@ export class ProformaService {
       );
     }
 
-    const productIds = [...new Set(dto.items.map((item) => item.productId))];
+    const calculator =
+      this.pricingCalculator ?? new PricingCalculatorService(this.prisma);
 
-    // Traer productos junto con sus priceTiers y escalas por volumen activas
-    const dbProducts = await this.prisma.product.findMany({
-      where: { id: { in: productIds } },
-      include: {
-        priceTiers: true,
-        quantityTiers: {
-          where: { isActive: true },
-          orderBy: { minQuantity: 'desc' },
-        },
-      },
+    const {
+      items: pricedItems,
+      grandTotal: totalAmount,
+      hasTier3: requiresApproval,
+    } = await calculator.calculateItemsPricing(dto.items, {
+      missingProductAsNotFound: true,
     });
 
-    const productMap = new Map(dbProducts.map((p) => [p.id, p]));
-
-    let totalAmount = 0;
-    let requiresApproval = false;
-
-    const details = dto.items.map((item) => {
-      const product = productMap.get(item.productId);
-
-      if (!product) {
-        throw new NotFoundException(
-          `El producto con ID ${item.productId} no existe.`,
-        );
-      }
-
-      if (!product.isActive) {
-        throw new BadRequestException(
-          `El producto "${product.name}" está inactivo.`,
-        );
-      }
-
-      const matchedTier = product.priceTiers.find(
-        (pt) => pt.tier === item.priceTier,
-      );
-
-      if (!matchedTier) {
-        throw new BadRequestException(
-          `El producto "${product.name}" no tiene configurado el nivel de precio Tier ${item.priceTier}.`,
-        );
-      }
-
-      const baseTierPrice = Number(matchedTier.price);
-
-      // Verificar si aplica descuento por volumen activo para esta cantidad
-      const matchedVolumeTier = product.quantityTiers.find(
-        (qt) =>
-          item.quantity >= qt.minQuantity &&
-          (qt.maxQuantity === null || item.quantity <= qt.maxQuantity),
-      );
-
-      const volumePrice = matchedVolumeTier
-        ? Number(matchedVolumeTier.tierPrice)
-        : null;
-      const authorizedPrice =
-        volumePrice !== null && volumePrice < baseTierPrice
-          ? volumePrice
-          : baseTierPrice;
-
-      if (item.priceTier === 3) {
-        requiresApproval = true;
-      }
-
-      const subtotal = Number((item.quantity * authorizedPrice).toFixed(2));
-      totalAmount = Number((totalAmount + subtotal).toFixed(2));
-
-      return {
-        productId: item.productId,
-        supplierId: item.supplierId,
-        quantity: item.quantity,
-        unitPrice: authorizedPrice,
-        priceTier: item.priceTier,
-        subtotal,
-      };
-    });
+    const details = pricedItems.map((item) => ({
+      productId: item.productId,
+      supplierId: item.supplierId,
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+      priceTier: item.priceTier,
+      subtotal: item.subtotal,
+    }));
 
     const status = requiresApproval
       ? ProformaStatus.PENDING_APPROVAL

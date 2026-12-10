@@ -4,253 +4,275 @@ import { SalesService } from './sales.service.js';
 import { BadRequestException } from '@nestjs/common';
 import type { ISalesRepository } from '../../domain/repositories/sales.repository.interface.js';
 import type { CreateSaleDto } from '../dtos/create-sale.dto.js';
+import { NubefactService } from '../../infrastructure/services/nubefact.service.js';
 
 describe('SalesService', () => {
-    let service: SalesService;
-    let repository: Partial<ISalesRepository>;
-    let prisma: {
-        proforma: { findUnique: ReturnType<typeof vi.fn>; update: ReturnType<typeof vi.fn> };
-        product: { findMany: ReturnType<typeof vi.fn> };
+  let service: SalesService;
+  let repository: Partial<ISalesRepository>;
+  let prisma: {
+    proforma: {
+      findUnique: ReturnType<typeof vi.fn>;
+      update: ReturnType<typeof vi.fn>;
     };
-    const baseItem = {
-        productId: 'b1d03cb4-77bf-4f51-b8ea-b1981775f0a1',
-        supplierId: 'c2d03cb4-77bf-4f51-b8ea-b1981775f0a2',
-        quantity: 2,
-        unitPrice: 50, // total: S/ 100.00
-        priceTier: 1,
+    product: { findMany: ReturnType<typeof vi.fn> };
+  };
+  const baseItem = {
+    productId: 'b1d03cb4-77bf-4f51-b8ea-b1981775f0a1',
+    supplierId: 'c2d03cb4-77bf-4f51-b8ea-b1981775f0a2',
+    quantity: 2,
+    unitPrice: 50, // total: S/ 100.00
+    priceTier: 1,
+  };
+
+  beforeEach(() => {
+    repository = {
+      findCustomerById: vi.fn(),
+      countTotalSales: vi.fn(),
+      countSalesBySeries: vi.fn(),
+      executeSaleTransaction: vi.fn(),
+      findAllSales: vi.fn(),
+      findSaleById: vi.fn(),
+      cancelSale: vi.fn(),
     };
 
-    beforeEach(() => {
-        repository = {
-            findCustomerById: vi.fn(),
-            countTotalSales: vi.fn(),
-            countSalesBySeries: vi.fn(),
-            executeSaleTransaction: vi.fn(),
-            findAllSales: vi.fn(),
-            findSaleById: vi.fn(),
-            cancelSale: vi.fn(),
-        };
+    prisma = {
+      proforma: {
+        findUnique: vi.fn(),
+        update: vi.fn(),
+      },
+      product: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: baseItem.productId,
+            internalCode: 'FLT-001',
+            name: 'Filtro de Aceite',
+            isActive: true,
+            isTaxable: true,
+            priceTiers: [
+              { tier: 1, price: 50 },
+              { tier: 2, price: 45 },
+              { tier: 3, price: 36 },
+            ],
+            quantityTiers: [],
+          },
+        ]),
+      },
+    };
 
-        prisma = {
-            proforma: {
-                findUnique: vi.fn(),
-                update: vi.fn(),
-            },
-            product: {
-                findMany: vi.fn().mockResolvedValue([
-                    {
-                        id: baseItem.productId,
-                        name: 'Filtro de Aceite',
-                        isActive: true,
-                        priceTiers: [
-                            { tier: 1, price: 50 },
-                            { tier: 2, price: 45 },
-                            { tier: 3, price: 36 },
-                        ],
-                    },
-                ]),
-            },
-        };
+    const nubefactService = {
+      emitComprobante: vi.fn().mockResolvedValue({
+        accepted: true,
+        externalId: 'MOCK-EXT-001',
+        cdrHash: 'MOCK-HASH-001',
+        qrCodeUrl: 'https://mock.qr/001',
+      }),
+    };
 
-        service = new SalesService(repository as ISalesRepository, prisma as any);
+    service = new SalesService(
+      repository as ISalesRepository,
+      prisma as any,
+      nubefactService as any,
+    );
+  });
+
+  it('debe ignorar el unitPrice enviado por el cliente y recalcular con el catálogo oficial (H01)', async () => {
+    vi.mocked(repository.findCustomerById!).mockResolvedValue({
+      id: 'cust-uuid',
+      documentNumber: '71234567',
+    } as any);
+    vi.mocked(repository.countTotalSales!).mockResolvedValue(1);
+    vi.mocked(repository.countSalesBySeries!).mockResolvedValue(1);
+    vi.mocked(repository.executeSaleTransaction!).mockResolvedValue({
+      id: 'sale-uuid',
+    } as any);
+
+    // Cliente intenta enviar unitPrice = 0 con pago 0
+    const zeroPriceItem = { ...baseItem, unitPrice: 0 };
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [zeroPriceItem],
+      payments: [{ method: 'CASH', amount: 0 }],
+    };
+
+    // Debe fallar por descuadre porque el servidor recalculó al precio real S/ 100.00
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      /no coincide con el total de la venta \(S\/ 100.00\)/,
+    );
+  });
+
+  it('debe rechazar ventas directas con nivel 3 si no cuentan con proforma aprobada (H02)', async () => {
+    const tier3Item = { ...baseItem, priceTier: 3 };
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [tier3Item],
+      payments: [{ method: 'CASH', amount: 72 }],
+    };
+
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      'Las ventas con Precio 3 (mayorista) requieren obligatoriamente de una proforma aprobada por gerencia.',
+    );
+  });
+
+  it('debe lanzar BadRequestException si la venta no contiene ítems', async () => {
+    const dto = {
+      items: [],
+      payments: [{ method: 'CASH', amount: 100 }],
+    } as unknown as CreateSaleDto;
+
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('debe lanzar BadRequestException si el pago no cuadra con el monto total', async () => {
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [baseItem], // Total = S/ 100.00
+      payments: [{ method: 'CASH', amount: 80 }], // Descuadre (faltan S/ 20.00)
+    };
+
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('debe exigir cliente con RUC válido de 11 dígitos al emitir FACTURA', async () => {
+    vi.mocked(repository.findCustomerById!).mockResolvedValue({
+      id: 'cust-uuid',
+      documentNumber: '12345678', // Solo 8 dígitos (DNI)
+    } as any);
+
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'FACTURA',
+      items: [baseItem],
+      payments: [{ method: 'CASH', amount: 100 }],
+    };
+
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      'Para emitir Factura electrónica (F001) es obligatorio asignar un cliente con RUC válido de 11 dígitos.',
+    );
+  });
+
+  it('debe exigir identificación en BOLETA si el monto total es >= S/ 700.00 y el cliente es comodín', async () => {
+    vi.mocked(repository.findCustomerById!).mockResolvedValue({
+      id: 'cust-uuid',
+      documentNumber: '00000000', // Cliente mostrador / comodín
+    } as any);
+
+    // 15 unidades a S/ 50.00 del catálogo oficial = S/ 750.00
+    const expensiveItem = { ...baseItem, quantity: 15 };
+
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [expensiveItem],
+      payments: [{ method: 'CASH', amount: 750 }],
+    };
+
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      /Por disposición de SUNAT, las Boletas por montos mayores o iguales a S\/ 700.00/,
+    );
+  });
+
+  it('debe lanzar BadRequestException si la proforma está en PENDING_APPROVAL', async () => {
+    prisma.proforma.findUnique.mockResolvedValue({
+      id: 'prof-uuid',
+      status: 'PENDING_APPROVAL',
+      expiresAt: new Date(Date.now() + 100000),
     });
 
-    it('debe ignorar el unitPrice enviado por el cliente y recalcular con el catálogo oficial (H01)', async () => {
-        vi.mocked(repository.findCustomerById!).mockResolvedValue({
-            id: 'cust-uuid',
-            documentNumber: '71234567',
-        } as any);
-        vi.mocked(repository.countTotalSales!).mockResolvedValue(1);
-        vi.mocked(repository.countSalesBySeries!).mockResolvedValue(1);
-        vi.mocked(repository.executeSaleTransaction!).mockResolvedValue({ id: 'sale-uuid' } as any);
+    const dto: CreateSaleDto = {
+      proformaId: 'prof-uuid',
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [baseItem],
+      payments: [{ method: 'CASH', amount: 100 }],
+    };
 
-        // Cliente intenta enviar unitPrice = 0 con pago 0
-        const zeroPriceItem = { ...baseItem, unitPrice: 0 };
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [zeroPriceItem],
-            payments: [{ method: 'CASH', amount: 0 }],
-        };
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      'No se puede procesar la venta: la proforma está pendiente de aprobación gerencial.',
+    );
+  });
 
-        // Debe fallar por descuadre porque el servidor recalculó al precio real S/ 100.00
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            /no coincide con el total de la venta \(S\/ 100.00\)/,
-        );
+  it('debe rechazar la venta si incluye Precio 3 pero la proforma asociada no está APPROVED (H02)', async () => {
+    prisma.proforma.findUnique.mockResolvedValue({
+      id: 'prof-tier1',
+      status: 'PENDING', // Proforma común no aprobada
+      expiresAt: new Date(Date.now() + 100000),
     });
 
-    it('debe rechazar ventas directas con nivel 3 si no cuentan con proforma aprobada (H02)', async () => {
-        const tier3Item = { ...baseItem, priceTier: 3 };
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [tier3Item],
-            payments: [{ method: 'CASH', amount: 72 }],
-        };
+    const dto: CreateSaleDto = {
+      proformaId: 'prof-tier1',
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [{ ...baseItem, priceTier: 3 }],
+      payments: [{ method: 'CASH', amount: 72 }],
+    };
 
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            'Las ventas con Precio 3 (mayorista) requieren obligatoriamente de una proforma aprobada por gerencia.',
-        );
-    });
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      'Para procesar una venta con Precio 3, la proforma debe contar con aprobación gerencial previa (APPROVED).',
+    );
+  });
 
-    it('debe lanzar BadRequestException si la venta no contiene ítems', async () => {
-        const dto = {
-            items: [],
-            payments: [{ method: 'CASH', amount: 100 }],
-        } as unknown as CreateSaleDto;
+  it('debe rechazar la venta directa si el producto está marcado como inactivo (H08)', async () => {
+    prisma.product.findMany.mockResolvedValue([
+      {
+        id: baseItem.productId,
+        name: 'Filtro Descontinuado',
+        isActive: false, // Producto inactivo
+        priceTiers: [{ tier: 1, price: 50 }],
+      },
+    ]);
 
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            BadRequestException,
-        );
-    });
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [baseItem],
+      payments: [{ method: 'CASH', amount: 100 }],
+    };
 
-    it('debe lanzar BadRequestException si el pago no cuadra con el monto total', async () => {
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [baseItem], // Total = S/ 100.00
-            payments: [{ method: 'CASH', amount: 80 }], // Descuadre (faltan S/ 20.00)
-        };
+    await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
+      /se encuentra inactivo y no puede ser vendido/,
+    );
+  });
 
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            BadRequestException,
-        );
-    });
+  it('debe calcular Subtotal, IGV (18%), generar la serie correspondiente y persistir la transacción', async () => {
+    vi.mocked(repository.findCustomerById!).mockResolvedValue({
+      id: 'cust-uuid',
+      documentNumber: '71234567',
+    } as any);
+    vi.mocked(repository.countTotalSales!).mockResolvedValue(5);
+    vi.mocked(repository.countSalesBySeries!).mockResolvedValue(10);
+    vi.mocked(repository.executeSaleTransaction!).mockResolvedValue({
+      id: 'sale-uuid',
+      code: 'VNT-2026-00006',
+    } as any);
 
-    it('debe exigir cliente con RUC válido de 11 dígitos al emitir FACTURA', async () => {
-        vi.mocked(repository.findCustomerById!).mockResolvedValue({
-            id: 'cust-uuid',
-            documentNumber: '12345678', // Solo 8 dígitos (DNI)
-        } as any);
+    const dto: CreateSaleDto = {
+      customerId: 'cust-uuid',
+      invoiceType: 'BOLETA',
+      items: [baseItem], // Total = S/ 100.00
+      payments: [{ method: 'CASH', amount: 100 }],
+    };
 
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'FACTURA',
-            items: [baseItem],
-            payments: [{ method: 'CASH', amount: 100 }],
-        };
+    await service.createSale(dto, 'seller-uuid');
 
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            'Para emitir Factura electrónica (F001) es obligatorio asignar un cliente con RUC válido de 11 dígitos.',
-        );
-    });
-
-    it('debe exigir identificación en BOLETA si el monto total es >= S/ 700.00 y el cliente es comodín', async () => {
-        vi.mocked(repository.findCustomerById!).mockResolvedValue({
-            id: 'cust-uuid',
-            documentNumber: '00000000', // Cliente mostrador / comodín
-        } as any);
-
-        // 15 unidades a S/ 50.00 del catálogo oficial = S/ 750.00
-        const expensiveItem = { ...baseItem, quantity: 15 };
-
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [expensiveItem],
-            payments: [{ method: 'CASH', amount: 750 }],
-        };
-
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            /Por disposición de SUNAT, las Boletas por montos mayores o iguales a S\/ 700.00/,
-        );
-    });
-
-    it('debe lanzar BadRequestException si la proforma está en PENDING_APPROVAL', async () => {
-        prisma.proforma.findUnique.mockResolvedValue({
-            id: 'prof-uuid',
-            status: 'PENDING_APPROVAL',
-            expiresAt: new Date(Date.now() + 100000),
-        });
-
-        const dto: CreateSaleDto = {
-            proformaId: 'prof-uuid',
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [baseItem],
-            payments: [{ method: 'CASH', amount: 100 }],
-        };
-
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            'No se puede procesar la venta: la proforma está pendiente de aprobación gerencial.',
-        );
-    });
-
-    it('debe rechazar la venta si incluye Precio 3 pero la proforma asociada no está APPROVED (H02)', async () => {
-        prisma.proforma.findUnique.mockResolvedValue({
-            id: 'prof-tier1',
-            status: 'PENDING', // Proforma común no aprobada
-            expiresAt: new Date(Date.now() + 100000),
-        });
-
-        const dto: CreateSaleDto = {
-            proformaId: 'prof-tier1',
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [{ ...baseItem, priceTier: 3 }],
-            payments: [{ method: 'CASH', amount: 72 }],
-        };
-
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            'Para procesar una venta con Precio 3, la proforma debe contar con aprobación gerencial previa (APPROVED).',
-        );
-    });
-
-    it('debe rechazar la venta directa si el producto está marcado como inactivo (H08)', async () => {
-        prisma.product.findMany.mockResolvedValue([
-            {
-                id: baseItem.productId,
-                name: 'Filtro Descontinuado',
-                isActive: false, // Producto inactivo
-                priceTiers: [{ tier: 1, price: 50 }],
-            },
-        ]);
-
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [baseItem],
-            payments: [{ method: 'CASH', amount: 100 }],
-        };
-
-        await expect(service.createSale(dto, 'seller-uuid')).rejects.toThrow(
-            /se encuentra inactivo y no puede ser vendido/,
-        );
-    });
-
-    it('debe calcular Subtotal, IGV (18%), generar la serie correspondiente y persistir la transacción', async () => {
-        vi.mocked(repository.findCustomerById!).mockResolvedValue({
-            id: 'cust-uuid',
-            documentNumber: '71234567',
-        } as any);
-        vi.mocked(repository.countTotalSales!).mockResolvedValue(5);
-        vi.mocked(repository.countSalesBySeries!).mockResolvedValue(10);
-        vi.mocked(repository.executeSaleTransaction!).mockResolvedValue({
-            id: 'sale-uuid',
-            code: 'VNT-2026-00006',
-        } as any);
-
-        const dto: CreateSaleDto = {
-            customerId: 'cust-uuid',
-            invoiceType: 'BOLETA',
-            items: [baseItem], // Total = S/ 100.00
-            payments: [{ method: 'CASH', amount: 100 }],
-        };
-
-        await service.createSale(dto, 'seller-uuid');
-
-        expect(repository.executeSaleTransaction).toHaveBeenCalledWith(
-            expect.objectContaining({
-                totalAmount: 100,
-                subtotal: 84.75, // 100 / 1.18 = 84.745... -> redondeado a 84.75
-                igvAmount: 15.25, // 100 - 84.75 = 15.25
-                invoice: expect.objectContaining({
-                    type: 'BOLETA',
-                    series: 'B001',
-                    correlative: 11,
-                    fullCode: 'B001-0000011',
-                }),
-            }),
-        );
-    });
+    expect(repository.executeSaleTransaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        totalAmount: 100,
+        subtotal: 84.75, // 100 / 1.18 = 84.745... -> redondeado a 84.75
+        igvAmount: 15.25, // 100 - 84.75 = 15.25
+        invoice: expect.objectContaining({
+          type: 'BOLETA',
+          series: 'B001',
+          correlative: 11,
+          fullCode: 'B001-0000011',
+        }),
+      }),
+    );
+  });
 });

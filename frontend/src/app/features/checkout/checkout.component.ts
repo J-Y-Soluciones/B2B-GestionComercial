@@ -2,6 +2,7 @@
 import {
   Component,
   OnInit,
+  DestroyRef,
   inject,
   signal,
   computed,
@@ -11,6 +12,7 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { SalesApiService } from '../../core/api/sales-api.service';
 import { ProformasService, type ProformaDto } from '../../core/services/proformas.service';
 import { ToastService } from '../../core/services/toast.service';
@@ -26,6 +28,18 @@ import { CheckoutPaymentFormComponent } from './components/checkout-payment-form
 import { CheckoutCustomerPickerModalComponent } from './components/checkout-customer-picker-modal.component';
 import type { CreateSalePayload, InvoiceType, PaymentMethod } from '../../core/models/sale.model';
 import type { Customer } from '../../core/models/customer.model';
+
+interface SaleDocumentSummary {
+  code: string;
+  totalAmount: number;
+  invoice?: {
+    type: string;
+    fullCode: string;
+    status: string;
+  };
+  wasSplit?: boolean;
+  splitInternalSale?: SaleDocumentSummary;
+}
 
 @Component({
   selector: 'app-checkout',
@@ -223,6 +237,7 @@ export class CheckoutComponent implements OnInit {
   private readonly salesApi = inject(SalesApiService);
   private readonly proformasService = inject(ProformasService);
   private readonly toast = inject(ToastService);
+  private readonly destroyRef = inject(DestroyRef);
 
   paymentForm = viewChild(CheckoutPaymentFormComponent);
   proformaId = signal<string | undefined>(undefined);
@@ -236,12 +251,14 @@ export class CheckoutComponent implements OnInit {
   sunatEnabled = signal<boolean>(false);
   isSubmitting = signal<boolean>(false);
   items = signal<CheckoutTableItem[]>([]);
-  totalAmount = signal<number>(0);
   availableProformas = signal<ProformaDto[]>([]);
   showModal = signal<boolean>(false);
   showDiscardModal = signal<boolean>(false);
   showCustomerPicker = signal<boolean>(false);
-  splitResultModal = signal<{ primary: any; internal: any } | null>(null);
+  splitResultModal = signal<{
+    primary: SaleDocumentSummary;
+    internal: SaleDocumentSummary;
+  } | null>(null);
 
   taxableTotal = computed(() => {
     const sum = this.items()
@@ -257,6 +274,8 @@ export class CheckoutComponent implements OnInit {
     return Number(sum.toFixed(2));
   });
 
+  totalAmount = computed(() => Number((this.taxableTotal() + this.nonTaxableTotal()).toFixed(2)));
+
   ngOnInit(): void {
     this.loadReadyProformas();
     const id = this.route.snapshot.paramMap.get('proformaId');
@@ -264,22 +283,28 @@ export class CheckoutComponent implements OnInit {
   }
 
   loadReadyProformas(): void {
-    this.proformasService.getProformas().subscribe((list) => {
-      const ready = list
-        .filter((p) => p.status === 'APPROVED' || p.status === 'PENDING')
-        .map((p: any) => {
-          if (p.details && p.details.length > 0) {
-            const realTotal = p.details.reduce(
-              (acc: number, d: any) => acc + Number(d.quantity) * Number(d.unitPrice),
-              0,
-            );
-            return { ...p, totalAmount: Number(realTotal.toFixed(2)) };
-          }
-          return p;
-        });
+    this.proformasService
+      .getProformas()
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (list) => {
+          const ready = list
+            .filter((p) => p.status === 'APPROVED' || p.status === 'PENDING')
+            .map((p: any) => {
+              if (p.details && p.details.length > 0) {
+                const realTotal = p.details.reduce(
+                  (acc: number, d: any) => acc + Number(d.quantity) * Number(d.unitPrice),
+                  0,
+                );
+                return { ...p, totalAmount: Number(realTotal.toFixed(2)) };
+              }
+              return p;
+            });
 
-      this.availableProformas.set(ready);
-    });
+          this.availableProformas.set(ready);
+        },
+        error: () => this.toast.show('No se pudieron cargar las proformas disponibles.', 'error'),
+      });
   }
 
   hasStockDeficit = computed(() => {
@@ -292,55 +317,55 @@ export class CheckoutComponent implements OnInit {
   onSelectProforma(id: string): void {
     this.proformaId.set(id);
     this.showModal.set(false);
-    this.proformasService.getById(id).subscribe({
-      next: (prof: any) => {
-        this.proformaCode.set(prof.code);
-        this.customerId.set(prof.customer?.id || '');
-        this.isApproved.set(prof.status === 'APPROVED' || prof.status === 'PENDING');
-        this.issuedAt.set(prof.createdAt);
-        this.customerName.set(prof.customer?.name || 'Cliente Mostrador');
-        this.documentNumber.set(prof.customer?.documentNumber || '-');
-        this.customerAddress.set(prof.customer?.address ?? undefined);
+    this.proformasService
+      .getById(id)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (prof: any) => {
+          this.proformaCode.set(prof.code);
+          this.customerId.set(prof.customer?.id || '');
+          this.isApproved.set(prof.status === 'APPROVED' || prof.status === 'PENDING');
+          this.issuedAt.set(prof.createdAt);
+          this.customerName.set(prof.customer?.name || 'Cliente Mostrador');
+          this.documentNumber.set(prof.customer?.documentNumber || '-');
+          this.customerAddress.set(prof.customer?.address ?? undefined);
 
-        const mappedItems: CheckoutTableItem[] = (prof.details || []).map((d: any) => {
-          const qty = Number(d.quantity);
-          const price = Number(d.unitPrice);
-          const lineSubtotal = Number((qty * price).toFixed(2));
+          const mappedItems: CheckoutTableItem[] = (prof.details || []).map((d: any) => {
+            const qty = Number(d.quantity);
+            const price = Number(d.unitPrice);
+            const lineSubtotal = Number((qty * price).toFixed(2));
 
-          const realSuppliers: { id: string; name: string; stock: number }[] = (
-            d.product?.stocks || []
-          ).map((st: any) => ({
-            id: st.supplierId,
-            name: st.supplier?.name || 'Proveedor General',
-            stock: Number(st.stock || 0),
-          }));
+            const realSuppliers: { id: string; name: string; stock: number }[] = (
+              d.product?.stocks || []
+            ).map((st: any) => ({
+              id: st.supplierId,
+              name: st.supplier?.name || 'Proveedor General',
+              stock: Number(st.stock || 0),
+            }));
 
-          const savedSupplier = realSuppliers.find((s) => s.id === d.supplierId);
-          const selectedSupplier =
-            savedSupplier || realSuppliers.find((s) => s.stock >= qty) || realSuppliers[0];
+            const savedSupplier = realSuppliers.find((s) => s.id === d.supplierId);
+            const selectedSupplier =
+              savedSupplier || realSuppliers.find((s) => s.stock >= qty) || realSuppliers[0];
 
-          return {
-            productId: d.productId,
-            code: d.product?.internalCode || 'SKU',
-            name: d.product?.name || 'Repuesto',
-            brand: d.product?.brand || 'Genérico',
-            isTaxable: d.product?.isTaxable ?? true,
-            quantity: qty,
-            unitPrice: price,
-            priceTier: d.priceTier,
-            subtotal: lineSubtotal,
-            supplierId: selectedSupplier ? selectedSupplier.id : '',
-            availableSuppliers: realSuppliers,
-          };
-        });
+            return {
+              productId: d.productId,
+              code: d.product?.internalCode || 'SKU',
+              name: d.product?.name || 'Repuesto',
+              brand: d.product?.brand || 'Genérico',
+              isTaxable: d.product?.isTaxable ?? true,
+              quantity: qty,
+              unitPrice: price,
+              priceTier: d.priceTier,
+              subtotal: lineSubtotal,
+              supplierId: selectedSupplier ? selectedSupplier.id : '',
+              availableSuppliers: realSuppliers,
+            };
+          });
 
-        this.items.set(mappedItems);
-
-        const calculatedTotal = mappedItems.reduce((acc, item) => acc + item.subtotal, 0);
-        this.totalAmount.set(Number(calculatedTotal.toFixed(2)));
-      },
-      error: () => this.toast.show('Error al cargar la proforma.', 'error'),
-    });
+          this.items.set(mappedItems);
+        },
+        error: () => this.toast.show('Error al cargar la proforma.', 'error'),
+      });
   }
 
   onCustomerReassigned(customer: Customer): void {
@@ -357,24 +382,26 @@ export class CheckoutComponent implements OnInit {
     this.showDiscardModal.set(false);
     if (!currentId) return;
 
-    this.proformasService.cancelProforma(currentId).subscribe({
-      next: () => {
-        this.toast.show('Operación cancelada y cotización descartada.', 'info');
-        this.clearCheckoutView();
-      },
-      error: (err) => {
-        this.toast.show(
-          err.error?.message || 'No se pudo descartar la proforma en el servidor.',
-          'error',
-        );
-      },
-    });
+    this.proformasService
+      .cancelProforma(currentId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: () => {
+          this.toast.show('Operación cancelada y cotización descartada.', 'info');
+          this.clearCheckoutView();
+        },
+        error: (err) => {
+          this.toast.show(
+            err.error?.message || 'No se pudo descartar la proforma en el servidor.',
+            'error',
+          );
+        },
+      });
   }
 
   private clearCheckoutView(): void {
     this.proformaId.set(undefined);
     this.items.set([]);
-    this.totalAmount.set(0);
     this.loadReadyProformas();
   }
 
@@ -402,6 +429,18 @@ export class CheckoutComponent implements OnInit {
     if (e.key === 'Escape') {
       if (this.splitResultModal()) {
         this.closeSplitModalAndGoToSales();
+        return;
+      }
+      if (this.showCustomerPicker()) {
+        this.showCustomerPicker.set(false);
+        return;
+      }
+      if (this.showDiscardModal()) {
+        this.showDiscardModal.set(false);
+        return;
+      }
+      if (this.showModal()) {
+        this.showModal.set(false);
         return;
       }
       this.returnToProformas();
@@ -461,23 +500,27 @@ export class CheckoutComponent implements OnInit {
       ],
     };
 
-    this.salesApi.createSale(payload).subscribe({
-      next: (sale: any) => {
-        this.isSubmitting.set(false);
-        if (sale.wasSplit && sale.splitInternalSale) {
-          this.splitResultModal.set({
-            primary: sale,
-            internal: sale.splitInternalSale,
-          });
-          return;
-        }
-        this.toast.show(`Venta ${sale.code} emitida exitosamente.`, 'success');
-        this.router.navigate(['/sales']);
-      },
-      error: (err) => {
-        this.isSubmitting.set(false);
-        this.toast.show(err.error?.message || 'Error al procesar la venta', 'error');
-      },
-    });
+    this.salesApi
+      .createSale(payload)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (sale: unknown) => {
+          this.isSubmitting.set(false);
+          const typedSale = sale as SaleDocumentSummary;
+          if (typedSale.wasSplit && typedSale.splitInternalSale) {
+            this.splitResultModal.set({
+              primary: typedSale,
+              internal: typedSale.splitInternalSale,
+            });
+            return;
+          }
+          this.toast.show(`Venta ${typedSale.code} emitida exitosamente.`, 'success');
+          this.router.navigate(['/sales']);
+        },
+        error: (err) => {
+          this.isSubmitting.set(false);
+          this.toast.show(err.error?.message || 'Error al procesar la venta', 'error');
+        },
+      });
   }
 }
