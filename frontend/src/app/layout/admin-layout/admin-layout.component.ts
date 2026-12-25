@@ -373,8 +373,10 @@ import { ToastService } from '../../core/services/toast.service';
                   </div>
                 </a>
 
+                <!-- Deshabilitado temporalmente: cambiar por el bloque <a> de abajo para activar -->
                 <div
                   class="flex items-center gap-3 px-3 py-2 rounded-lg text-slate-400 text-xs cursor-default"
+                  title="Módulo deshabilitado temporalmente"
                 >
                   <svg
                     class="w-4 h-4 text-slate-300 shrink-0"
@@ -393,6 +395,36 @@ import { ToastService } from '../../core/services/toast.service';
                     <span class="truncate">Proveedores & OC</span>
                   }
                 </div>
+
+                <!--
+                @if (canAccessSuppliers()) {
+                  <a
+                    routerLink="/suppliers"
+                    (click)="onNavigate()"
+                    routerLinkActive="!bg-[#064e3b] !text-white shadow-xs active-item"
+                    class="flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 hover:bg-slate-100/80 hover:text-slate-900 transition-all text-xs font-medium group"
+                  >
+                    <div class="flex items-center gap-3 min-w-0">
+                      <svg
+                        class="w-4 h-4 text-slate-400 group-hover:text-slate-600 group-[.active-item]:text-emerald-300 shrink-0"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.8"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+                        ></path>
+                      </svg>
+                      @if (sidebarExpanded() || mobileMenuOpen()) {
+                        <span class="truncate">Proveedores & OC</span>
+                      }
+                    </div>
+                  </a>
+                }-->
+                
               </div>
             </div>
 
@@ -631,6 +663,11 @@ export class AdminLayoutComponent implements OnInit {
     return role === 'ADMIN' || role === 'MANAGER';
   });
 
+  public canAccessSuppliers = computed(() => {
+    const role = this.currentUser()?.role;
+    return role === 'ADMIN' || role === 'MANAGER' || role === 'WAREHOUSE';
+  });
+
   public hasProformasAccess = computed(() => {
     return this.modules().some((m) => m.moduleCode === 'PROFORMAS');
   });
@@ -669,6 +706,7 @@ export class AdminLayoutComponent implements OnInit {
     if (url.includes('/catalog')) return 'Catálogo e Inventario';
     if (url.includes('/customers')) return 'Clientes';
     if (url.includes('/prospects')) return 'Prospectos de Talleres';
+    if (url.includes('/suppliers')) return 'Proveedores & OC';
     if (url.includes('/approvals')) return 'Aprobaciones (T3)';
     if (url.includes('/users')) return 'Usuarios';
     return 'Panel';

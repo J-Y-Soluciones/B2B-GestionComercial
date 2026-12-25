@@ -114,6 +114,17 @@ export const routes: Routes = [
           ),
         title: 'Prospectos de Talleres | Sistema de Repuestos',
       },
+      // // Descomentar para activar el módulo de Proveedores & OC
+      // {
+      //   path: 'suppliers',
+      //   canActivate: [roleGuard],
+      //   data: { roles: ['ADMIN', 'MANAGER', 'WAREHOUSE'] },
+      //   loadComponent: () =>
+      //     import('./features/suppliers/suppliers-list.component').then(
+      //       (m) => m.SuppliersListComponent,
+      //     ),
+      //   title: 'Proveedores & OC | Sistema de Repuestos',
+      // },
       {
         path: 'approvals',
         canActivate: [roleGuard],

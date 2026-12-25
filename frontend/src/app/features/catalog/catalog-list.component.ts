@@ -25,6 +25,8 @@ import {
   type ProductFormData,
 } from './components/product-form-modal.component';
 import type { Product } from '../../core/models/product.model';
+import { BulkImportModalComponent } from './components/bulk-import-modal.component';
+import { type BulkImportResult } from '../../core/api/products-api.service';
 
 @Component({
   selector: 'app-catalog-list',
@@ -38,6 +40,7 @@ import type { Product } from '../../core/models/product.model';
     CatalogTableComponent,
     StockModalComponent,
     ProductFormModalComponent,
+    BulkImportModalComponent,
   ],
   template: `
     <div class="space-y-4 sm:space-y-5 font-sans">
@@ -45,6 +48,7 @@ import type { Product } from '../../core/models/product.model';
         [canManage]="canManageStock()"
         (refresh)="loadProducts()"
         (create)="openCreateModal()"
+        (importExcel)="openBulkImportModal()"
       />
 
       <app-catalog-kpis
@@ -90,6 +94,16 @@ import type { Product } from '../../core/models/product.model';
           [isSaving]="isSavingProduct()"
           (close)="closeProductModal()"
           (save)="handleProductSave($event)"
+        />
+      }
+
+      @if (isBulkImportOpen()) {
+        <app-bulk-import-modal
+          [isUploading]="isImportingBulk()"
+          [result]="bulkImportResult()"
+          (close)="closeBulkImportModal()"
+          (downloadTemplate)="handleDownloadTemplate()"
+          (upload)="handleBulkImport($event)"
         />
       }
     </div>
@@ -318,5 +332,56 @@ export class CatalogListComponent implements OnInit {
         this.toast.show(Array.isArray(msg) ? msg.join(', ') : msg, 'error');
       },
     });
+  }
+  isBulkImportOpen = signal(false);
+  isImportingBulk = signal(false);
+  bulkImportResult = signal<BulkImportResult | null>(null);
+
+  openBulkImportModal(): void {
+    this.bulkImportResult.set(null);
+    this.isBulkImportOpen.set(true);
+  }
+
+  closeBulkImportModal(): void {
+    this.isBulkImportOpen.set(false);
+  }
+
+  handleDownloadTemplate(): void {
+    this.productsApi
+      .downloadBulkTemplate()
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (blob) => {
+          const url = window.URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'plantilla_productos_vortex.xlsx';
+          a.click();
+          window.URL.revokeObjectURL(url);
+        },
+        error: () => this.toast.show('No se pudo descargar la plantilla.', 'error'),
+      });
+  }
+
+  handleBulkImport(file: File): void {
+    this.isImportingBulk.set(true);
+    this.productsApi
+      .bulkImport(file)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (res) => {
+          this.isImportingBulk.set(false);
+          this.bulkImportResult.set(res);
+          this.toast.show(
+            `Importación lista: ${res.createdCount} creados, ${res.updatedCount} actualizados.`,
+            res.errorCount > 0 ? 'info' : 'success',
+          );
+          this.loadProducts();
+        },
+        error: (err) => {
+          this.isImportingBulk.set(false);
+          this.toast.show(err?.error?.message || 'Error al procesar el Excel.', 'error');
+        },
+      });
   }
 }

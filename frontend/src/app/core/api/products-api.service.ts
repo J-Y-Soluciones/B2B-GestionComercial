@@ -5,6 +5,20 @@ import { Observable, tap } from 'rxjs';
 import type { Product, ProductSearchFilters } from '../models/product.model';
 import { environment } from '../../../environments/environment.development';
 
+export interface BulkImportRowError {
+  row: number;
+  internalCode?: string;
+  message: string;
+}
+
+export interface BulkImportResult {
+  totalRows: number;
+  createdCount: number;
+  updatedCount: number;
+  errorCount: number;
+  errors: BulkImportRowError[];
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -67,5 +81,17 @@ export class ProductsApiService {
 
   findByBarcode(barcode: string): Observable<Product> {
     return this.http.get<Product>(`${this.baseUrl}/by-barcode/${barcode}`);
+  }
+
+  downloadBulkTemplate(): Observable<Blob> {
+    return this.http.get(`${this.baseUrl}/bulk/template`, {
+      responseType: 'blob',
+    });
+  }
+
+  bulkImport(file: File): Observable<BulkImportResult> {
+    const formData = new FormData();
+    formData.append('file', file);
+    return this.http.post<BulkImportResult>(`${this.baseUrl}/bulk/import`, formData);
   }
 }
